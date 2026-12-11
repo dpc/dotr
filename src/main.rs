@@ -45,8 +45,12 @@ fn run() -> anyhow::Result<()> {
     }
 
     match opts.command {
-        opts::Command::Link => dotr.link(&opts.src_dir, &opts.dst_dir)?,
-        opts::Command::Unlink => dotr.unlink(&opts.src_dir, &opts.dst_dir)?,
+        opts::Command::Link => dotr
+            .link(&opts.src_dir, &opts.dst_dir)
+            .context("link failed")?,
+        opts::Command::Unlink => dotr
+            .unlink(&opts.src_dir, &opts.dst_dir)
+            .context("unlink failed")?,
     }
 
     Ok(())
@@ -54,7 +58,9 @@ fn run() -> anyhow::Result<()> {
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("Error: {error}");
+        // `{:#}` prints the whole context chain; plain `{error}` would show only
+        // the outermost context and hide the filesystem error underneath.
+        eprintln!("Error: {error:#}");
         process::exit(-1);
     }
 }

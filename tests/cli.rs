@@ -141,6 +141,14 @@ fn help_describes_the_command_line_interface() {
     assert!(stdout.contains("unlink"));
     assert!(stdout.contains("--dry-run"));
     assert!(stdout.contains("--force"));
+    assert!(
+        stdout.contains("Destination base directory."),
+        "--dst-dir has no description:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Create symlinks in the destination"),
+        "link has no description:\n{stdout}"
+    );
     assert!(output.stderr.is_empty());
 }
 
@@ -580,6 +588,7 @@ fn link_reports_a_missing_source() {
 
     let output = sandbox.run_with_paths("link", &[], &missing, &sandbox.dst);
 
+    assert_error(&output, "link failed");
     assert_error(&output, "No such file or directory");
 }
 
@@ -896,6 +905,7 @@ fn unlink_missing_destination_base_reports_canonicalization_error() {
 
     let output = sandbox.run("unlink", &[]);
 
+    assert_error(&output, "unlink failed");
     assert_error(&output, "No such file or directory");
 }
 
