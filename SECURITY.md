@@ -41,9 +41,10 @@ prove that every requested path was inspected or changed.
 
 ## Configuration
 
-Missing, unreadable, or malformed `.dotr` files are silently treated as default
-traversal. A root-level `.dotr` file is skipped and does not change traversal.
-Treat source configuration as trusted input.
+A missing `.dotr` file means default traversal and is not reported. A
+configuration file that cannot be read or parsed is logged as a warning and also
+falls back to default traversal. A root-level `.dotr` file is skipped and does
+not change traversal. Treat source configuration as trusted input.
 
 Changing a directory's `traverse` setting between runs does not undo the earlier
 operation, and both directions are hazardous:

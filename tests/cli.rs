@@ -39,6 +39,10 @@ impl Sandbox {
         let mut command = Command::new(env!("CARGO_BIN_EXE_dotr"));
         command
             .env_clear()
+            // Log assertions match on plain text. Without this the formatter
+            // wraps levels in ANSI escapes whenever stderr is not a terminal,
+            // and those matches stop working without failing.
+            .env("NO_COLOR", "1")
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .current_dir(&self.src);
@@ -116,6 +120,38 @@ fn assert_symlink(path: impl AsRef<Path>, target: impl AsRef<Path>) {
 
 fn assert_missing(path: impl AsRef<Path>) {
     assert!(fs::symlink_metadata(path).is_err());
+}
+
+/// A source entry called `collision` and a real, non-empty directory at the
+/// matching destination path.
+fn real_directory_collision(build_source: impl FnOnce(&Path)) -> Sandbox {
+    let sandbox = Sandbox::new();
+    let collision = sandbox.dst.join("collision");
+    fs::create_dir(&collision).unwrap();
+    write(collision.join("valuable"), "keep");
+    build_source(&sandbox.src);
+    sandbox
+}
+
+/// Asserts that a forced operation refused a real directory, naming the path it
+/// refused, and left the directory's contents alone.
+fn assert_real_directory_refused(output: &Output, refused: &Path) {
+    assert_runtime_error(output);
+    let logged = stderr(output);
+    let shown = refused.display().to_string();
+    assert!(
+        logged.contains("as it's a real directory"),
+        "expected a real-directory refusal, got:\n{logged}"
+    );
+    assert!(
+        logged.contains(&shown),
+        "expected the refusal to name {shown}, got:\n{logged}"
+    );
+    assert_eq!(
+        fs::read_to_string(refused.join("valuable")).unwrap(),
+        "keep",
+        "contents of {shown} did not survive"
+    );
 }
 
 fn configured_directory_conflicts() -> Sandbox {
@@ -340,7 +376,7 @@ fn dotr_control_files_are_never_linked() {
 }
 
 #[test]
-fn malformed_dotr_config_is_silently_ignored() {
+fn malformed_dotr_config_warns_and_falls_back_to_default_traversal() {
     let sandbox = Sandbox::new();
     fs::create_dir_all(sandbox.src.join("configured")).unwrap();
     write(sandbox.src.join("configured/.dotr"), "not valid = [");
@@ -349,10 +385,55 @@ fn malformed_dotr_config_is_silently_ignored() {
     let output = sandbox.run("link", &[]);
 
     assert_success(&output);
+    assert!(
+        stderr(&output).contains("Cannot parse directory configuration"),
+        "{}",
+        stderr(&output)
+    );
     assert!(sandbox.dst.join("configured").is_dir());
     assert_symlink(
         sandbox.dst.join("configured/file"),
         sandbox.src.join("configured/file"),
+    );
+}
+
+#[test]
+fn unrecognized_traverse_value_warns_and_falls_back_to_default_traversal() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.src.join("configured")).unwrap();
+    // Traversal values are lower-case, so this is a mistake, not a synonym.
+    write(sandbox.src.join("configured/.dotr"), "traverse = \"Link\"");
+    write(sandbox.src.join("configured/file"), "content");
+
+    let output = sandbox.run("link", &[]);
+
+    assert_success(&output);
+    assert!(
+        stderr(&output).contains("Cannot parse directory configuration"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(sandbox.dst.join("configured").is_dir());
+    assert_symlink(
+        sandbox.dst.join("configured/file"),
+        sandbox.src.join("configured/file"),
+    );
+}
+
+#[test]
+fn directories_without_a_dotr_file_are_never_reported() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.src.join("plain/nested")).unwrap();
+    write(sandbox.src.join("plain/file"), "content");
+    write(sandbox.src.join("plain/nested/file"), "content");
+
+    let output = sandbox.run("link", &["-vv"]);
+
+    assert_success(&output);
+    assert!(
+        !stderr(&output).contains("WARN"),
+        "an unconfigured tree must stay quiet, got:\n{}",
+        stderr(&output)
     );
 }
 
@@ -460,18 +541,31 @@ fn force_replaces_regular_files_and_wrong_symlinks() {
 
 #[test]
 fn force_refuses_to_replace_a_real_directory_with_a_file_link() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("collision"), "source");
-    fs::create_dir(sandbox.dst.join("collision")).unwrap();
-    write(sandbox.dst.join("collision/valuable"), "keep");
+    let sandbox = real_directory_collision(|src| write(src.join("collision"), "source"));
 
     let output = sandbox.run("link", &["--force"]);
 
-    assert_runtime_error(&output);
-    assert_eq!(
-        fs::read_to_string(sandbox.dst.join("collision/valuable")).unwrap(),
-        "keep"
-    );
+    assert_real_directory_refused(&output, &sandbox.dst.join("collision"));
+}
+
+#[test]
+fn force_refuses_to_replace_a_real_directory_with_a_symlink_link() {
+    let sandbox = real_directory_collision(|src| {
+        symlink(OsStr::new("../elsewhere"), src.join("collision")).unwrap();
+    });
+
+    let output = sandbox.run("link", &["--force"]);
+
+    assert_real_directory_refused(&output, &sandbox.dst.join("collision"));
+}
+
+#[test]
+fn force_dry_run_refuses_to_replace_a_real_directory() {
+    let sandbox = real_directory_collision(|src| write(src.join("collision"), "source"));
+
+    let output = sandbox.run("link", &["--force", "--dry-run"]);
+
+    assert_real_directory_refused(&output, &sandbox.dst.join("collision"));
 }
 
 #[test]
@@ -813,18 +907,31 @@ fn force_unlink_removes_regular_files_and_wrong_symlinks() {
 
 #[test]
 fn force_unlink_refuses_to_remove_a_real_directory_for_a_file() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("collision"), "source");
-    fs::create_dir(sandbox.dst.join("collision")).unwrap();
-    write(sandbox.dst.join("collision/valuable"), "keep");
+    let sandbox = real_directory_collision(|src| write(src.join("collision"), "source"));
 
     let output = sandbox.run("unlink", &["--force"]);
 
-    assert_runtime_error(&output);
-    assert_eq!(
-        fs::read_to_string(sandbox.dst.join("collision/valuable")).unwrap(),
-        "keep"
-    );
+    assert_real_directory_refused(&output, &sandbox.dst.join("collision"));
+}
+
+#[test]
+fn force_unlink_refuses_to_remove_a_real_directory_for_a_symlink() {
+    let sandbox = real_directory_collision(|src| {
+        symlink(OsStr::new("../elsewhere"), src.join("collision")).unwrap();
+    });
+
+    let output = sandbox.run("unlink", &["--force"]);
+
+    assert_real_directory_refused(&output, &sandbox.dst.join("collision"));
+}
+
+#[test]
+fn force_unlink_dry_run_refuses_to_remove_a_real_directory() {
+    let sandbox = real_directory_collision(|src| write(src.join("collision"), "source"));
+
+    let output = sandbox.run("unlink", &["--force", "--dry-run"]);
+
+    assert_real_directory_refused(&output, &sandbox.dst.join("collision"));
 }
 
 #[test]

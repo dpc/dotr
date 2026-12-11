@@ -72,7 +72,9 @@ Controls how the directory is traversed during link/unlink operations.
 - `traverse = "link"` — Instead of traversing the directory and linking its contents individually, create a symlink to the directory itself. This is useful when new files created in the destination should automatically appear in the source (e.g. for revision control).
 
 The `.dotr` file itself is never linked to the destination.
-Malformed configuration files are silently ignored.
+A directory with no `.dotr` file is not reported. A configuration file that
+cannot be read or parsed is logged as a warning and treated as default
+traversal.
 
 Changing a directory's traversal mode does not undo the earlier operation. See
 [`SECURITY.md`](SECURITY.md) for both transition hazards: adding

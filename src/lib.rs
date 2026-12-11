@@ -30,10 +30,33 @@ enum Operation {
 
 fn read_dir_config(dir: &Path) -> DirConfig {
     let config_path = dir.join(DOTR_CONFIG_FILE);
-    fs::read_to_string(&config_path)
-        .ok()
-        .and_then(|content| toml::from_str(&content).ok())
-        .unwrap_or_default()
+
+    let content = match fs::read_to_string(&config_path) {
+        // Most directories have no configuration file. That is the normal case,
+        // not a problem, so it stays quiet.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return DirConfig::default(),
+        Err(error) => {
+            warn!(
+                path = %config_path.display(),
+                %error,
+                "Cannot read directory configuration, using default traversal"
+            );
+            return DirConfig::default();
+        }
+        Ok(content) => content,
+    };
+
+    match toml::from_str(&content) {
+        Ok(config) => config,
+        Err(error) => {
+            warn!(
+                path = %config_path.display(),
+                %error,
+                "Cannot parse directory configuration, using default traversal"
+            );
+            DirConfig::default()
+        }
+    }
 }
 
 /// Configures and runs dotfile link and unlink operations.
@@ -85,18 +108,7 @@ impl Dotr {
 
         if dst.exists() || dst.symlink_metadata().is_ok() {
             if self.force {
-                if dst
-                    .symlink_metadata()
-                    .is_ok_and(|metadata| metadata.file_type().is_dir())
-                    && !dst
-                        .symlink_metadata()
-                        .is_ok_and(|metadata| metadata.file_type().is_symlink())
-                {
-                    return Err(io::Error::other(format!(
-                        "Can't safely remove {} as it's a real directory",
-                        dst.display()
-                    )));
-                }
+                refuse_real_directory(&dst)?;
                 if !self.dry_run {
                     debug!(src = %src.display(), dst = %dst.display(), "Force removing destination for directory link");
                     fs::remove_file(&dst)?;
@@ -204,6 +216,7 @@ impl Dotr {
         trace!(src = %src.display(), dst=%dst.display(), "Source is a file");
         if dst.exists() || dst.symlink_metadata().is_ok() {
             if self.force {
+                refuse_real_directory(dst)?;
                 if self.dry_run {
                     debug!(src = %src.display(), dst=%dst.display(), "Force removing destination (dry-run)");
                 } else {
@@ -240,6 +253,7 @@ impl Dotr {
         trace!(src = %src.display(), dst=%dst.display(), "src-link" = %src_link.display(), "Source is a symlink");
         if dst.exists() || dst.symlink_metadata().is_ok() {
             if self.force {
+                refuse_real_directory(dst)?;
                 if self.dry_run {
                     debug!(src = %src.display(), dst = %dst.display(), "Force removing destination (dry-run)");
                 } else {
@@ -424,6 +438,7 @@ impl Dotr {
         let dst_metadata = dst_metadata?;
 
         if self.force {
+            refuse_real_directory(dst)?;
             if self.dry_run {
                 debug!(src = %src.display(), dst = %dst.display(), "Force removing (dry run)");
             } else {
@@ -463,6 +478,7 @@ impl Dotr {
         let dst_metadata = dst_metadata?;
 
         if self.force {
+            refuse_real_directory(dst)?;
             if !self.dry_run {
                 fs::remove_file(dst)?;
                 return Ok(());
@@ -498,6 +514,28 @@ impl Dotr {
 fn destination_path(src: &Path, src_base: &Path, dst_base: &Path) -> PathBuf {
     let src_relative = src.strip_prefix(src_base).unwrap();
     dst_base.join(src_relative)
+}
+
+/// Refuses to replace `dst` when it is a real directory.
+///
+/// Force mode replaces files and symlinks, but removing a directory tree is not
+/// something a single-entry operation can do safely, so every path that would
+/// remove a destination checks this first and reports the offending path.
+/// Symlinks to directories are allowed through: removing one deletes only the
+/// link. A dry run reports the same refusal a real run would.
+fn refuse_real_directory(dst: &Path) -> io::Result<()> {
+    // `symlink_metadata` never reports `is_dir` for a symlink, so a directory
+    // symlink passes here even though it resolves to a directory.
+    if dst
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_dir())
+    {
+        return Err(io::Error::other(format!(
+            "Can't safely remove {} as it's a real directory",
+            dst.display()
+        )));
+    }
+    Ok(())
 }
 
 fn should_traverse(entry: &DirEntry) -> bool {
