@@ -23,6 +23,13 @@ but force unlink also removes unrelated files and symlinks. Real directories
 receive limited protection, but that protection does not confine operations
 when an intermediate path component is a symlink.
 
+"Matching" means different things for different source types. For a source
+*file*, the destination symlink must point at the absolute source path. For a
+source *symlink*, the comparison is on the link target string alone, with no
+check that `dotr` placed the destination link there. An independently created
+destination symlink whose target happens to equal the source link's target is
+therefore removed by a plain unlink.
+
 Operations are incremental and non-transactional. An error can leave a
 partially updated destination, and `dotr` provides no rollback. Keep
 recoverable backups and review both base paths before running destructive
@@ -37,6 +44,18 @@ prove that every requested path was inspected or changed.
 Missing, unreadable, or malformed `.dotr` files are silently treated as default
 traversal. A root-level `.dotr` file is skipped and does not change traversal.
 Treat source configuration as trusted input.
+
+Changing a directory's `traverse` setting between runs does not undo the earlier
+operation, and both directions are hazardous:
+
+- Adding `traverse = "link"` after a normal link leaves the per-file links that
+  the normal link created behind. `unlink` then sees a real directory where it
+  expects a directory symlink, warns once, exits successfully, and leaves the
+  subtree in place. Remove the `.dotr` file and unlink again to clean up.
+- Removing `traverse = "link"` leaves the directory symlink in place while
+  traversal falls back to per-file handling. Walk paths below it resolve through
+  that surviving symlink, so `unlink --force` removes the *source* files. A
+  non-force unlink warns and preserves them.
 
 ## Logging
 

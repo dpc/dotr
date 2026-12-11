@@ -45,7 +45,8 @@ fn read_dir_config(dir: &Path) -> DirConfig {
 #[derive(Debug, Default)]
 #[must_use]
 pub struct Dotr {
-    /// Whether operations should report actions without modifying the filesystem.
+    /// Whether filesystem mutations are suppressed. Operations are inspected
+    /// and logged, but nothing is created or removed.
     dry_run: bool,
     /// Whether operations may replace destinations.
     force: bool,

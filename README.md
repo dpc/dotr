@@ -19,6 +19,19 @@ cargo install dotr
 dotr help
 ```
 
+Both operations take a destination base `--dst-dir <DIR>` and an optional source
+base `--src-dir <DIR>` (default `.`). Add `--dry-run` to inspect what an
+operation would do without creating or removing anything.
+
+## Symlinks
+
+Source symlinks are copied verbatim: the destination link receives exactly the
+target string of the source link, and `dotr` never rewrites it. Absolute targets
+keep working unchanged. Relative targets are resolved against the destination
+link's own location, so a target that pointed at a sibling outside the linked
+subtree can dangle once it lands in the destination. Shaping the destination
+tree like the source tree gives relative targets the best chance of resolving.
+
 ## Logging
 
 Logs use `tracing`, are written to standard error, and default to the `info`
@@ -60,6 +73,12 @@ Controls how the directory is traversed during link/unlink operations.
 
 The `.dotr` file itself is never linked to the destination.
 Malformed configuration files are silently ignored.
+
+Changing a directory's traversal mode does not undo the earlier operation. See
+[`SECURITY.md`](SECURITY.md) for both transition hazards: adding
+`traverse = "link"` strands the per-file links an earlier normal link created,
+and removing it leaves a directory symlink that `unlink --force` follows back
+into the source tree.
 
 Example `.dotr` file:
 
