@@ -1006,18 +1006,18 @@ fn force_unlink_dry_run_preserves_wrong_destination() {
 }
 
 #[test]
-fn unlink_missing_destination_base_reports_canonicalization_error() {
+fn unlink_rejects_a_missing_destination_base() {
     let sandbox = Sandbox::new();
     fs::remove_dir(&sandbox.dst).unwrap();
 
     let output = sandbox.run("unlink", &[]);
 
     assert_error(&output, "unlink failed");
-    assert_error(&output, "No such file or directory");
+    assert_error(&output, "Destination doesn't exist");
 }
 
 #[test]
-fn unlink_destination_base_file_is_a_successful_no_op() {
+fn unlink_rejects_a_destination_base_that_is_a_file() {
     let sandbox = Sandbox::new();
     write(sandbox.src.join("file"), "source");
     fs::remove_dir(&sandbox.dst).unwrap();
@@ -1025,7 +1025,8 @@ fn unlink_destination_base_file_is_a_successful_no_op() {
 
     let output = sandbox.run("unlink", &[]);
 
-    assert_success(&output);
+    assert_error(&output, "unlink failed");
+    assert_error(&output, "Destination is not a directory");
     assert_eq!(fs::read_to_string(&sandbox.dst).unwrap(), "valuable");
 }
 

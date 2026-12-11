@@ -297,19 +297,7 @@ impl Dotr {
     pub fn link(&self, src_base: &Path, dst_base: &Path) -> io::Result<()> {
         info!(src = %src_base.display(), dst = %dst_base.display(), "Starting link operation");
 
-        if !dst_base.exists() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "Destination doesn't exist",
-            ));
-        }
-
-        if !dst_base.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "Destination is not a directory",
-            ));
-        }
+        check_destination_base(dst_base)?;
 
         let dst_base = dst_base.canonicalize()?;
         let src_base = src_base.canonicalize()?;
@@ -333,6 +321,8 @@ impl Dotr {
     /// transactional and provides no rollback.
     pub fn unlink(&self, src_base: &Path, dst_base: &Path) -> io::Result<()> {
         info!(src = %src_base.display(), dst = %dst_base.display(), "Starting unlink operation");
+
+        check_destination_base(dst_base)?;
 
         let dst_base = dst_base.canonicalize()?;
         let src_base = src_base.canonicalize()?;
@@ -514,6 +504,29 @@ impl Dotr {
 fn destination_path(src: &Path, src_base: &Path, dst_base: &Path) -> PathBuf {
     let src_relative = src.strip_prefix(src_base).unwrap();
     dst_base.join(src_relative)
+}
+
+/// Checks that `dst_base` names an existing directory.
+///
+/// Both operations need this before canonicalizing. Canonicalization alone
+/// accepts a regular file, and every entry below it would then be reported as
+/// having nothing to do, so a mistaken `--dst-dir` would look like success.
+fn check_destination_base(dst_base: &Path) -> io::Result<()> {
+    if !dst_base.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Destination doesn't exist",
+        ));
+    }
+
+    if !dst_base.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Destination is not a directory",
+        ));
+    }
+
+    Ok(())
 }
 
 /// Refuses to replace `dst` when it is a real directory.
