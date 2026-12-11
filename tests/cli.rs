@@ -454,6 +454,47 @@ fn traverse_link_config_links_a_whole_directory() {
 }
 
 #[test]
+fn traverse_link_directories_are_skipped_rather_than_walked() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.src.join("configured/nested/deep")).unwrap();
+    write(sandbox.src.join("configured/.dotr"), "traverse = \"link\"");
+    write(sandbox.src.join("configured/file"), "content");
+    write(sandbox.src.join("configured/nested/deep/file"), "content");
+
+    let link = sandbox.run("link", &["-vv"]);
+    assert_success(&link);
+    assert_symlink(
+        sandbox.dst.join("configured"),
+        sandbox.src.join("configured"),
+    );
+    assert_no_descent_into_configured_directory(&link);
+
+    let unlink = sandbox.run("unlink", &["-vv"]);
+    assert_success(&unlink);
+    assert_missing(sandbox.dst.join("configured"));
+    assert_no_descent_into_configured_directory(&unlink);
+}
+
+/// Asserts that an operation replaced a `traverse = "link"` directory with one
+/// symlink instead of walking into it.
+///
+/// The destination looks the same either way. Descending resolves each child
+/// through the new directory symlink onto entries that already exist, so nothing
+/// extra is created; on link the children are reported as conflicts, and on
+/// unlink they find nothing to remove. The log is the only place the two differ.
+fn assert_no_descent_into_configured_directory(output: &Output) {
+    let logged = stderr(output);
+    assert!(
+        !logged.contains("Walking path"),
+        "walked into a traverse=link directory instead of skipping it:\n{logged}"
+    );
+    assert!(
+        !logged.contains("WARN"),
+        "unexpected warnings while linking a configured directory:\n{logged}"
+    );
+}
+
+#[test]
 fn root_traverse_link_config_is_ignored() {
     let sandbox = Sandbox::new();
     write(sandbox.src.join(".dotr"), "traverse = \"link\"");

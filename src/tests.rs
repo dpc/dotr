@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use tempfile::TempDir;
@@ -13,16 +13,41 @@ fn assert_is_link(path: &Path, links_to: &Path) {
     assert_eq!(dst_path, links_to);
 }
 
-fn setup() -> (TempDir, TempDir) {
-    (TempDir::new().unwrap(), TempDir::new().unwrap())
+/// A pair of temporary directories, ready to be linked and unlinked.
+struct Sandbox {
+    /// Keeps the source directory alive for the duration of a test.
+    _src: TempDir,
+    /// Keeps the destination directory alive for the duration of a test.
+    _dst: TempDir,
+    /// Resolved source base.
+    src: PathBuf,
+    /// Resolved destination base.
+    dst: PathBuf,
+}
+
+/// Creates fresh source and destination directories.
+///
+/// Both bases are resolved to their real paths. `link` and `unlink`
+/// canonicalize their bases before walking, so every link target they record is
+/// a resolved path; comparing against an unresolved `$TMPDIR` fails whenever
+/// that variable is reached through a symlink.
+fn setup() -> Sandbox {
+    let src = TempDir::new().unwrap();
+    let dst = TempDir::new().unwrap();
+    Sandbox {
+        src: src.path().canonicalize().unwrap(),
+        dst: dst.path().canonicalize().unwrap(),
+        _src: src,
+        _dst: dst,
+    }
 }
 
 // ── link: basic operations ──────────────────────────────────────────
 
 #[test]
 fn link_single_file() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     create_file(&src.join("a"))?;
@@ -33,8 +58,8 @@ fn link_single_file() -> io::Result<()> {
 
 #[test]
 fn link_multiple_files() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     create_file(&src.join("a"))?;
@@ -50,8 +75,8 @@ fn link_multiple_files() -> io::Result<()> {
 
 #[test]
 fn link_nested_file() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     fs::create_dir_all(src.join("foo"))?;
@@ -64,8 +89,8 @@ fn link_nested_file() -> io::Result<()> {
 
 #[test]
 fn link_creates_parent_dirs() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     fs::create_dir_all(src.join("a").join("b").join("c"))?;
@@ -82,8 +107,8 @@ fn link_creates_parent_dirs() -> io::Result<()> {
 
 #[test]
 fn link_symlink_duplicated() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     create_file(&src.join("target"))?;
@@ -100,8 +125,8 @@ fn link_symlink_duplicated() -> io::Result<()> {
 
 #[test]
 fn link_idempotent_file() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     create_file(&src.join("a"))?;
@@ -114,8 +139,8 @@ fn link_idempotent_file() -> io::Result<()> {
 
 #[test]
 fn link_idempotent_symlink() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     create_file(&src.join("target"))?;
@@ -132,8 +157,8 @@ fn link_idempotent_symlink() -> io::Result<()> {
 
 #[test]
 fn link_existing_regular_file_no_force() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     create_file(&src.join("a"))?;
@@ -149,8 +174,8 @@ fn link_existing_regular_file_no_force() -> io::Result<()> {
 
 #[test]
 fn link_existing_symlink_elsewhere_no_force() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
     let other = TempDir::new().unwrap();
 
@@ -169,8 +194,8 @@ fn link_existing_symlink_elsewhere_no_force() -> io::Result<()> {
 
 #[test]
 fn link_force_overwrites_file() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new().set_force();
 
     create_file(&src.join("a"))?;
@@ -183,8 +208,8 @@ fn link_force_overwrites_file() -> io::Result<()> {
 
 #[test]
 fn link_force_overwrites_symlink() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new().set_force();
 
     create_file(&src.join("a"))?;
@@ -204,8 +229,8 @@ fn link_force_overwrites_symlink() -> io::Result<()> {
 
 #[test]
 fn link_skips_git_dir() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     fs::create_dir_all(src.join(".git"))?;
@@ -223,8 +248,8 @@ fn link_skips_git_dir() -> io::Result<()> {
 
 #[test]
 fn link_dry_run_no_changes() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new().set_dry_run();
 
     create_file(&src.join("a"))?;
@@ -237,25 +262,31 @@ fn link_dry_run_no_changes() -> io::Result<()> {
 // ── link: error cases ───────────────────────────────────────────────
 
 #[test]
-fn link_dst_not_exist() {
-    let src = TempDir::new().unwrap();
+fn link_dst_not_exist() -> io::Result<()> {
+    let sandbox = TempDir::new()?;
+    // A child that is never created, so the test cannot pass by accident if
+    // some unrelated path happens to exist.
+    let missing = sandbox.path().join("never-created");
     let dotr = super::Dotr::new();
 
-    let result = dotr.link(src.path(), Path::new("/tmp/dotr_nonexistent_dir"));
-    assert!(result.is_err());
+    let error = dotr.link(sandbox.path(), &missing).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert_eq!(error.to_string(), "Destination doesn't exist");
+    Ok(())
 }
 
 #[test]
 fn link_dst_not_dir() -> io::Result<()> {
-    let src = TempDir::new().unwrap();
-    let dst = TempDir::new().unwrap();
+    let src = TempDir::new()?;
+    let dst = TempDir::new()?;
     let dotr = super::Dotr::new();
 
     let dst_file = dst.path().join("not_a_dir");
     create_file(&dst_file)?;
 
-    let result = dotr.link(src.path(), &dst_file);
-    assert!(result.is_err());
+    let error = dotr.link(src.path(), &dst_file).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(error.to_string(), "Destination is not a directory");
     Ok(())
 }
 
@@ -263,8 +294,8 @@ fn link_dst_not_dir() -> io::Result<()> {
 
 #[test]
 fn unlink_removes_linked_file() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     create_file(&src.join("a"))?;
@@ -278,8 +309,8 @@ fn unlink_removes_linked_file() -> io::Result<()> {
 
 #[test]
 fn unlink_removes_linked_symlink() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     create_file(&src.join("target"))?;
@@ -295,8 +326,8 @@ fn unlink_removes_linked_symlink() -> io::Result<()> {
 
 #[test]
 fn unlink_nested_file() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     fs::create_dir_all(src.join("d"))?;
@@ -312,8 +343,8 @@ fn unlink_nested_file() -> io::Result<()> {
 
 #[test]
 fn unlink_nonexistent_dst_ok() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     create_file(&src.join("a"))?;
@@ -325,23 +356,23 @@ fn unlink_nonexistent_dst_ok() -> io::Result<()> {
 
 #[test]
 fn unlink_regular_file_no_force() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     create_file(&src.join("a"))?;
-    create_file(&dst.join("a"))?; // regular file, not a symlink
+    fs::write(dst.join("a"), "valuable")?; // regular file, not a symlink
 
     dotr.unlink(src, dst)?; // should warn but not remove
 
-    assert!(dst.join("a").exists());
+    assert_eq!(fs::read_to_string(dst.join("a"))?, "valuable");
     Ok(())
 }
 
 #[test]
 fn unlink_symlink_wrong_target_no_force() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     create_file(&src.join("a"))?;
@@ -358,8 +389,8 @@ fn unlink_symlink_wrong_target_no_force() -> io::Result<()> {
 
 #[test]
 fn unlink_force_removes_regular_file() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new().set_force();
 
     create_file(&src.join("a"))?;
@@ -372,8 +403,8 @@ fn unlink_force_removes_regular_file() -> io::Result<()> {
 
 #[test]
 fn unlink_force_removes_wrong_symlink() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new().set_force();
 
     create_file(&src.join("a"))?;
@@ -389,8 +420,8 @@ fn unlink_force_removes_wrong_symlink() -> io::Result<()> {
 
 #[test]
 fn unlink_dry_run_no_changes() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr_link = super::Dotr::new();
     let dotr_dry = super::Dotr::new().set_dry_run();
 
@@ -406,8 +437,8 @@ fn unlink_dry_run_no_changes() -> io::Result<()> {
 
 #[test]
 fn roundtrip_multiple_files() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     fs::create_dir_all(src.join("d"))?;
@@ -435,8 +466,8 @@ fn write_dotr_config(dir: &Path, content: &str) -> io::Result<()> {
 
 #[test]
 fn dotr_traverse_link_symlinks_directory() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     fs::create_dir_all(src.join("subdir"))?;
@@ -457,8 +488,8 @@ fn dotr_traverse_link_symlinks_directory() -> io::Result<()> {
 
 #[test]
 fn dotr_traverse_link_does_not_link_dotr_file() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     create_file(&src.join("a"))?;
@@ -474,29 +505,9 @@ fn dotr_traverse_link_does_not_link_dotr_file() -> io::Result<()> {
 }
 
 #[test]
-fn dotr_traverse_link_skips_content_linking() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
-    let dotr = super::Dotr::new();
-
-    fs::create_dir_all(src.join("subdir").join("nested"))?;
-    create_file(&src.join("subdir").join("file"))?;
-    create_file(&src.join("subdir").join("nested").join("deep"))?;
-    write_dotr_config(&src.join("subdir"), "traverse = \"link\"")?;
-
-    dotr.link(src, dst)?;
-
-    // subdir itself is a symlink, not a real directory with individual file
-    // symlinks
-    let meta = dst.join("subdir").symlink_metadata()?;
-    assert!(meta.file_type().is_symlink());
-    Ok(())
-}
-
-#[test]
 fn dotr_traverse_link_idempotent() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     fs::create_dir_all(src.join("subdir"))?;
@@ -512,8 +523,8 @@ fn dotr_traverse_link_idempotent() -> io::Result<()> {
 
 #[test]
 fn dotr_traverse_link_unlink_roundtrip() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     fs::create_dir_all(src.join("subdir"))?;
@@ -530,8 +541,8 @@ fn dotr_traverse_link_unlink_roundtrip() -> io::Result<()> {
 
 #[test]
 fn dotr_traverse_link_mixed_with_regular_files() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     create_file(&src.join("regular"))?;
@@ -559,8 +570,8 @@ fn dotr_traverse_link_mixed_with_regular_files() -> io::Result<()> {
 
 #[test]
 fn dotr_no_config_traverses_normally() -> io::Result<()> {
-    let (src, dst) = setup();
-    let (src, dst) = (src.path(), dst.path());
+    let sandbox = setup();
+    let (src, dst) = (&sandbox.src, &sandbox.dst);
     let dotr = super::Dotr::new();
 
     fs::create_dir_all(src.join("subdir"))?;
