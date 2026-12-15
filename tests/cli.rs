@@ -1165,3 +1165,14 @@ fn rust_log_does_not_override_the_default_filter() {
     assert!(output.stdout.is_empty());
     assert!(stderr(&output).contains("Starting link operation"));
 }
+
+#[test]
+fn destination_lookup_preserves_symlink_loop_errors() {
+    let sandbox = Sandbox::new();
+    fs::remove_dir(&sandbox.dst).unwrap();
+    symlink(&sandbox.dst, &sandbox.dst).unwrap();
+    let error = sandbox.dst.metadata().unwrap_err();
+    for operation in ["link", "unlink"] {
+        assert_error(&sandbox.run(operation, &[]), &error.to_string());
+    }
+}

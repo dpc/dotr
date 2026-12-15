@@ -512,21 +512,18 @@ fn destination_path(src: &Path, src_base: &Path, dst_base: &Path) -> PathBuf {
 /// accepts a regular file, and every entry below it would then be reported as
 /// having nothing to do, so a mistaken `--dst-dir` would look like success.
 fn check_destination_base(dst_base: &Path) -> io::Result<()> {
-    if !dst_base.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "Destination doesn't exist",
-        ));
-    }
-
-    if !dst_base.is_dir() {
-        return Err(io::Error::new(
+    match dst_base.metadata() {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "Destination is not a directory",
-        ));
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Destination doesn't exist",
+        )),
+        Err(error) => Err(error),
     }
-
-    Ok(())
 }
 
 /// Refuses to replace `dst` when it is a real directory.
