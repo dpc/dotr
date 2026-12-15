@@ -20,8 +20,8 @@ dotr help
 ```
 
 Both operations take a destination base `--dst-dir <DIR>` and an optional source
-base `--src-dir <DIR>` (default `.`). Add `--dry-run` to inspect what an
-operation would do without creating or removing anything.
+base `--src-dir <DIR>` (default `.`). Add `--dry-run` to run without
+creating or removing anything.
 
 ## Symlinks
 
@@ -72,7 +72,7 @@ Controls how the directory is traversed during link/unlink operations.
 - `traverse = "link"` — Instead of traversing the directory and linking its contents individually, create a symlink to the directory itself. This is useful when new files created in the destination should automatically appear in the source (e.g. for revision control).
 
 The `.dotr` file itself is never linked to the destination.
-A directory with no `.dotr` file is not reported. A configuration file that
+A missing `.dotr` file or dangling `.dotr` symlink is not reported. A file that
 cannot be read or parsed is logged as a warning and treated as default
 traversal.
 

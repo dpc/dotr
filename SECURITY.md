@@ -25,7 +25,7 @@ when an intermediate path component is a symlink.
 
 "Matching" means different things for different source types. For a source
 *file*, the destination symlink must point at the absolute source path. For a
-source *symlink*, the comparison is on the link target string alone, with no
+source *symlink*, the comparison uses Rust path equality, with no
 check that `dotr` placed the destination link there. An independently created
 destination symlink whose target happens to equal the source link's target is
 therefore removed by a plain unlink.
@@ -41,8 +41,8 @@ prove that every requested path was inspected or changed.
 
 ## Configuration
 
-A missing `.dotr` file means default traversal and is not reported. A
-configuration file that cannot be read or parsed is logged as a warning and also
+A missing `.dotr` file (including a dangling symlink) silently selects default
+traversal. A configuration file that cannot be read or parsed is logged as a warning and also
 falls back to default traversal. A root-level `.dotr` file is skipped and does
 not change traversal. Treat source configuration as trusted input.
 
@@ -56,7 +56,8 @@ operation, and both directions are hazardous:
 - Removing `traverse = "link"` leaves the directory symlink in place while
   traversal falls back to per-file handling. Walk paths below it resolve through
   that surviving symlink, so `unlink --force` removes the *source* files. A
-  non-force unlink warns and preserves them.
+  non-force unlink preserves regular files but can remove source symlinks:
+  through the directory link, each source symlink matches its own target.
 
 ## Logging
 

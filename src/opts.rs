@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 pub enum Command {
     /// Create symlinks in the destination for every source entry
     Link,
-    /// Remove the symlinks a previous link created
+    /// Remove matching destination symlinks
     Unlink,
 }
 
@@ -24,7 +24,7 @@ pub struct Options {
     /// Operation to perform
     #[command(subcommand)]
     pub command: Command,
-    /// Log what would change without creating or removing anything
+    /// Run without creating or removing anything
     #[arg(long)]
     pub dry_run: bool,
     /// Replace or delete existing non-directory destinations
