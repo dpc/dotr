@@ -9,6 +9,18 @@ pub enum Command {
     Link,
     /// Remove matching destination symlinks
     Unlink,
+    /// Synchronize managed symlinks and prune stale ones after checking for conflicts
+    Reconcile {
+        /// JSON state file for this destination and dotfile tree
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Absolute target prefix instead of the unresolved source path
+        #[arg(long)]
+        link_root: Option<PathBuf>,
+        /// Also replace exact links into this absolute legacy root at desired paths
+        #[arg(long)]
+        legacy_src_dir: Option<PathBuf>,
+    },
 }
 
 /// Command-line options for `dotr`.

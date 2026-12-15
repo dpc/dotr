@@ -76,6 +76,16 @@ impl Sandbox {
             .arg(operation);
         command
     }
+
+    fn manifest(&self) -> PathBuf {
+        self.dst.join("state/links.json")
+    }
+
+    fn reconcile(&self, flags: &[&str]) -> Command {
+        let mut command = self.operation_command("reconcile", flags, &self.src, &self.dst);
+        command.arg("--manifest").arg(self.manifest());
+        command
+    }
 }
 
 fn write(path: impl AsRef<Path>, content: &str) {
@@ -1175,4 +1185,195 @@ fn destination_lookup_preserves_symlink_loop_errors() {
     for operation in ["link", "unlink"] {
         assert_error(&sandbox.run(operation, &[]), &error.to_string());
     }
+}
+
+#[test]
+fn reconcile_activates_changes_and_prunes_across_generations() {
+    let s = Sandbox::new();
+    let stable = s.home.join("current");
+    let legacy = s.home.join("missing");
+    symlink(&s.src, &stable).unwrap();
+    write(s.src.join(".dotr"), "ignored");
+    write(s.src.join("file"), "");
+    fs::create_dir(s.src.join("bundle")).unwrap();
+    write(s.src.join("bundle/.dotr"), "traverse = 'link'");
+    symlink("../raw//./item", s.src.join("copy")).unwrap();
+    symlink(legacy.join("file"), s.dst.join("file")).unwrap();
+    symlink(legacy.join("other"), s.dst.join("other")).unwrap();
+    let run = |flags: &[&str]| {
+        s.reconcile(flags)
+            .arg("--legacy-src-dir")
+            .arg(&legacy)
+            .arg("--link-root")
+            .arg(&stable)
+            .output()
+            .unwrap()
+    };
+
+    assert_success(&run(&["--dry-run"]));
+    assert_missing(s.dst.join("state"));
+    assert_missing(s.dst.join("bundle"));
+    assert_symlink(s.dst.join("file"), legacy.join("file"));
+    assert_success(&run(&[]));
+    assert_symlink(s.dst.join("file"), stable.join("file"));
+    assert_symlink(s.dst.join("bundle"), stable.join("bundle"));
+    assert_eq!(
+        s.dst.join("copy").read_link().unwrap().as_os_str(),
+        "../raw//./item"
+    );
+    let before = fs::read(s.manifest()).unwrap();
+
+    fs::remove_dir_all(s.src.join("bundle")).unwrap();
+    fs::remove_file(s.src.join("copy")).unwrap();
+    symlink("new", s.src.join("copy")).unwrap();
+    write(s.src.join("another"), "");
+    let activate = |flags: &[&str]| {
+        s.operation_command("reconcile", flags, &stable, &s.dst)
+            .arg("--manifest")
+            .arg(s.manifest())
+            .output()
+            .unwrap()
+    };
+    assert_success(&activate(&["--dry-run"]));
+    assert_eq!(before, fs::read(s.manifest()).unwrap());
+    assert_symlink(s.dst.join("bundle"), stable.join("bundle"));
+    assert_success(&activate(&[]));
+    assert_success(&activate(&[]));
+    assert_missing(s.dst.join("bundle"));
+    assert_symlink(s.dst.join("another"), stable.join("another"));
+    assert_symlink(s.dst.join("copy"), "new");
+    fs::remove_file(s.src.join("copy")).unwrap();
+    assert_success(&activate(&[]));
+    assert_missing(s.dst.join("copy"));
+    assert_symlink(s.dst.join("other"), legacy.join("other"));
+}
+
+#[test]
+fn reconcile_preflights_even_stale_links_and_compares_raw_targets() {
+    let s = Sandbox::new();
+    symlink("a//b", s.src.join("z")).unwrap();
+    symlink("a//b", s.dst.join("z")).unwrap();
+    assert_success(&s.reconcile(&[]).output().unwrap());
+    let before = fs::read(s.manifest()).unwrap();
+    fs::remove_file(s.src.join("z")).unwrap();
+    fs::remove_file(s.dst.join("z")).unwrap();
+    symlink("a/b", s.dst.join("z")).unwrap();
+    write(s.src.join("first"), "");
+    for flags in [&[][..], &["--dry-run"]] {
+        assert_runtime_error(&s.reconcile(flags).output().unwrap());
+        assert_missing(s.dst.join("first"));
+        assert_eq!(before, fs::read(s.manifest()).unwrap());
+        assert_symlink(s.dst.join("z"), "a/b");
+    }
+}
+
+#[test]
+fn reconcile_rejects_conflicts_before_writing_any_links() {
+    let s = Sandbox::new();
+    write(s.src.join("first"), "");
+    fs::create_dir(s.src.join("z")).unwrap();
+    write(s.src.join("z/item"), "");
+    let reject = || {
+        assert_runtime_error(&s.reconcile(&[]).output().unwrap());
+        assert_missing(s.dst.join("first"));
+        assert_missing(s.manifest());
+    };
+    symlink(&s.home, s.dst.join("z")).unwrap();
+    reject();
+    assert_missing(s.home.join("item"));
+    fs::remove_file(s.dst.join("z")).unwrap();
+    fs::create_dir(s.dst.join("z")).unwrap();
+    write(s.dst.join("z/item"), "valuable");
+    reject();
+    assert_eq!(
+        fs::read_to_string(s.dst.join("z/item")).unwrap(),
+        "valuable"
+    );
+    fs::remove_file(s.dst.join("z/item")).unwrap();
+    symlink("/legacy/wrong", s.dst.join("z/item")).unwrap();
+    assert_runtime_error(
+        &s.reconcile(&[])
+            .args(["--legacy-src-dir", "/legacy"])
+            .output()
+            .unwrap(),
+    );
+    assert_missing(s.dst.join("first"));
+    fs::remove_file(s.dst.join("z/item")).unwrap();
+    write(s.src.join("z/.dotr"), "traverse = 'invalid'");
+    reject();
+}
+
+#[test]
+fn reconcile_protects_manifest_paths_and_rejects_escaping_records() {
+    let s = Sandbox::new();
+    write(s.src.join("first"), "");
+    write(s.src.join("state"), "");
+    assert_runtime_error(&s.reconcile(&[]).output().unwrap());
+    assert_missing(s.dst.join("first"));
+    fs::remove_file(s.src.join("state")).unwrap();
+    symlink(&s.home, s.dst.join("state")).unwrap();
+    assert_runtime_error(&s.reconcile(&[]).output().unwrap());
+    assert_missing(s.home.join("links.json"));
+    fs::remove_file(s.dst.join("state")).unwrap();
+    fs::create_dir(s.dst.join("state")).unwrap();
+    symlink("valuable", s.home.join("item")).unwrap();
+    let manifest = serde_json::json!({"destination": s.dst, "links":[["../home/item","valuable"]]});
+    write(s.manifest(), &manifest.to_string());
+    assert_runtime_error(&s.reconcile(&[]).output().unwrap());
+    assert_symlink(s.home.join("item"), "valuable");
+    assert_missing(s.dst.join("first"));
+}
+
+#[test]
+fn reconcile_rejects_force_and_preserves_managed_source_aliases() {
+    let s = Sandbox::new();
+    let alias = s.dst.join("current");
+    symlink(&s.home, s.src.join("current")).unwrap();
+    write(s.home.join("item"), "");
+    assert_error(
+        &s.reconcile(&["--force"]).output().unwrap(),
+        "does not support --force",
+    );
+    assert_missing(s.manifest());
+    assert_success(&s.reconcile(&[]).output().unwrap());
+
+    for src in [&alias, &s.home] {
+        let mut command = s.operation_command("reconcile", &[], src, &s.dst);
+        if src == &s.home {
+            command.arg("--link-root").arg(&alias);
+        }
+        let output = command
+            .arg("--manifest")
+            .arg(s.manifest())
+            .output()
+            .unwrap();
+        assert_error(&output, "overlaps destination");
+        assert_symlink(&alias, &s.home);
+        assert_missing(s.dst.join("item"));
+    }
+}
+
+#[test]
+fn reconcile_requires_manual_cleanup_after_interrupted_directory_transition() {
+    let s = Sandbox::new();
+    let bundle = s.src.join("bundle");
+    fs::create_dir(&bundle).unwrap();
+    write(bundle.join(".dotr"), "traverse = 'link'");
+    write(bundle.join("item"), "");
+    let run = || s.reconcile(&[]).output().unwrap();
+    assert_success(&run());
+    let old = fs::read(s.manifest()).unwrap();
+    fs::remove_file(bundle.join(".dotr")).unwrap();
+    assert_runtime_error(&run());
+    let dst = s.dst.join("bundle");
+    fs::remove_file(&dst).unwrap();
+    assert_success(&run());
+    // Model a failed manifest rename: new topology but old ownership records.
+    fs::write(s.manifest(), old).unwrap();
+    assert_runtime_error(&run());
+    assert_symlink(dst.join("item"), bundle.join("item"));
+    fs::remove_file(dst.join("item")).unwrap();
+    fs::remove_dir(&dst).unwrap();
+    assert_success(&run());
+    assert_symlink(dst.join("item"), bundle.join("item"));
 }

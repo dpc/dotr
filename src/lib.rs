@@ -1,5 +1,7 @@
 //! Filesystem operations for linking and unlinking a dotfile tree.
 
+mod reconcile;
+
 use std::{
     ffi::OsStr,
     fs, io,

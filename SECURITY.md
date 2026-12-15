@@ -1,7 +1,8 @@
 # Reliability and security model
 
 `dotr` is a convenience tool for dotfiles in directory trees controlled by one
-trusted user. It is not a security boundary.
+trusted user. It is not a security boundary. The trusted-path, quiescence,
+and privilege requirements apply to all operations.
 
 ## Path assumptions
 
@@ -10,8 +11,8 @@ trusted user. It is not a security boundary.
 - Source and destination trees must remain quiescent for the duration of an
   operation. Filesystem checks and mutations are separate system calls, so
   concurrent changes can alter outcomes.
-- Intermediate destination symlinks are followed. They can redirect link and
-  unlink operations outside the destination base.
+- `link` and `unlink` follow intermediate destination symlinks. Those symlinks
+  can redirect operations outside the destination base.
 - Do not use paths writable by untrusted users and do not run `dotr` with
   elevated privileges.
 
@@ -41,10 +42,13 @@ prove that every requested path was inspected or changed.
 
 ## Configuration
 
-A missing `.dotr` file (including a dangling symlink) silently selects default
-traversal. A configuration file that cannot be read or parsed is logged as a warning and also
-falls back to default traversal. A root-level `.dotr` file is skipped and does
-not change traversal. Treat source configuration as trusted input.
+A missing nested `.dotr` file selects default traversal. For `link` and
+`unlink`, a dangling `.dotr` symlink also selects default traversal without a
+warning. If a nested `.dotr` file is unreadable or malformed, those commands
+warn and use default traversal. `reconcile` fails on a nested `.dotr` file
+that is dangling, unreadable, or malformed.
+A root-level `.dotr` file is skipped and does not change traversal.
+Treat source configuration as trusted input.
 
 Changing a directory's `traverse` setting between runs does not undo the earlier
 operation, and both directions are hazardous:
@@ -64,3 +68,46 @@ operation, and both directions are hazardous:
 Default `info` logs include source and destination base paths. `debug` and
 `trace` logs include individual filesystem paths. Treat captured standard error
 as potentially sensitive.
+
+## Reconcile
+
+Unlike `link` and `unlink`, `reconcile` requires real directories throughout
+the destination and manifest ancestry. It rejects `..` components in the
+source, link root, destination, and manifest paths. Keep the source (including
+its aliases) and link root disjoint from the destination and manifest.
+`reconcile` does not resolve symlinks in the link root, so check that aliases
+won't redirect links into the destination or manifest. Use filesystems with
+byte-sensitive path lookup for both the destination and manifest. Case folding
+or name normalization can make different paths refer to the same entry and
+defeat collision checks during preflight.
+
+`reconcile` requires UTF-8 manifest data and fails on traversal errors and on
+unreadable or malformed nested configurations. Resolve directory/link conflicts
+by hand before changing traversal modes. `reconcile` logs planned changes,
+including paths and targets, at the `info` level.
+
+Trust the manifest as authority for link removal. `reconcile` can adopt a
+symlink you created outside `dotr` if its target matches byte for byte, then
+remove it in a later run. Keep the same manifest across generations. If
+different manifests share a destination, give each a disjoint set of managed
+paths. Otherwise two manifests can adopt the same exact link, and either
+can later prune it.
+
+Keep the trees quiescent during preflight and application. `reconcile`
+atomically replaces the manifest as its last step, but an I/O failure can leave
+the destination partially updated. After any partial apply, retry the same
+generation before switching. Switching first can leave newly created links
+untracked. A retry usually recovers from an I/O error.
+
+If you manually cleared a traversal-mode conflict
+and the operation failed before replacing the manifest, clean up the partial
+changes before retrying that generation:
+
+1. Back up the destination and manifest.
+2. Inspect the affected paths. Remove any links the failed run created there
+   and any empty parent directories it created there. If the old directory
+   link was `a` and the new layout has a link at `a/b`, remove the new
+   `a/b` and then the empty directory `a` if the failed run created them.
+   If the old link was `a/b` and the failed run created a directory link at
+   `a`, remove only the link `a`; never descend through it.
+3. Retry the same generation.

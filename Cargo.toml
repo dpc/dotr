@@ -15,13 +15,12 @@ repository = "https://github.com/dpc/dotr"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 walkdir = "2"
-
-[dev-dependencies]
-tempfile = "3"
 
 [lints.rust]
 missing_docs = "warn"

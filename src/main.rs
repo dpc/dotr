@@ -51,6 +51,19 @@ fn run() -> anyhow::Result<()> {
         opts::Command::Unlink => dotr
             .unlink(&opts.src_dir, &opts.dst_dir)
             .context("unlink failed")?,
+        opts::Command::Reconcile {
+            manifest,
+            link_root,
+            legacy_src_dir,
+        } => dotr
+            .reconcile(
+                &opts.src_dir,
+                &opts.dst_dir,
+                &manifest,
+                link_root.as_deref(),
+                legacy_src_dir.as_deref(),
+            )
+            .context("reconcile failed")?,
     }
 
     Ok(())

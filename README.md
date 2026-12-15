@@ -1,9 +1,8 @@
 # dotr
 
-`dotr` is a very simple dotfile manager.
-
-It supports `link` and `unlink` operations and couple
-of basic flags like `force`.
+`dotr` manages dotfiles with symlinks. Use `link` and `unlink` for individual
+operations, or `reconcile` to record and update managed links across activations.
+The `link` and `unlink` operations support `--force`.
 
 ## Installation
 
@@ -19,9 +18,37 @@ cargo install dotr
 dotr help
 ```
 
-Both operations take a destination base `--dst-dir <DIR>` and an optional source
+All operations take a destination base `--dst-dir <DIR>` and an optional source
 base `--src-dir <DIR>` (default `.`). Add `--dry-run` to run without
 creating or removing anything.
+
+## Reconcile managed links
+
+Run `reconcile` each time you activate a changed source tree. Preview the
+changes with `--dry-run`:
+
+```sh
+dotr --dry-run --src-dir /etc/dot --dst-dir "$HOME" reconcile \
+  --manifest "$HOME/.local/state/dotr/dot.json" --legacy-src-dir "$HOME/old-dot"
+```
+
+Run the same command without `--dry-run` to apply the changes. Use a dedicated,
+trusted JSON manifest for each source tree and destination pair, and keep the
+same manifest across generations. If different manifests share a destination,
+assign them disjoint sets of managed paths. If the manifest doesn't exist,
+`reconcile` starts with no recorded links.
+
+`reconcile` adopts existing links that match the desired targets. It updates or
+prunes a recorded link only if its target still matches the recorded target
+exactly. At a path where it wants to place a link, it can also replace a link
+whose target is exactly `--legacy-src-dir/<relative path>`. The legacy tree need
+not exist. Other collisions cause `reconcile` to fail before making changes.
+`reconcile` never removes real directories and rejects `--force`.
+
+For files and directories with `traverse = "link"`, the target prefix defaults
+to the absolute source path without resolving symlinks. To inspect a generation
+at a different `--src-dir` while writing stable links, pass an absolute
+`--link-root /etc/dot`. `reconcile` copies source symlink targets verbatim.
 
 ## Symlinks
 
@@ -49,7 +76,7 @@ An empty `DOTR_LOG` uses that fallback; an invalid filter is a startup error.
 ## Safety
 
 `dotr` is a convenience tool for trusted, quiescent directory trees. It does
-not confine operations beneath `--dst-dir`: symlinks in intermediate
+not generally confine operations beneath `--dst-dir`: symlinks in intermediate
 destination path components can redirect writes and removals elsewhere.
 Source and destination bases must not overlap.
 
@@ -72,9 +99,11 @@ Controls how the directory is traversed during link/unlink operations.
 - `traverse = "link"` — Instead of traversing the directory and linking its contents individually, create a symlink to the directory itself. This is useful when new files created in the destination should automatically appear in the source (e.g. for revision control).
 
 The `.dotr` file itself is never linked to the destination.
-A missing `.dotr` file or dangling `.dotr` symlink is not reported. A file that
-cannot be read or parsed is logged as a warning and treated as default
-traversal.
+A missing nested `.dotr` file selects default traversal. For `link` and
+`unlink`, a dangling `.dotr` symlink also selects default traversal without a
+warning. If a nested `.dotr` file is unreadable or malformed, those commands
+warn and use default traversal. `reconcile` fails on a nested `.dotr` file
+that is dangling, unreadable, or malformed.
 
 Changing a directory's traversal mode does not undo the earlier operation. See
 [`SECURITY.md`](SECURITY.md) for both transition hazards: adding
