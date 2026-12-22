@@ -6,9 +6,9 @@ mod install;
 mod report;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, DirBuilder, File, Permissions},
-    io,
+    io::{self, Write},
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, PermissionsExt},
@@ -59,6 +59,8 @@ pub(super) struct Batch {
     references: PathBuf,
     /// Selected paths, in deterministic order.
     paths: BTreeSet<PathBuf>,
+    /// Successful generation merges, keyed by relative destination.
+    merged: BTreeMap<PathBuf, String>,
 }
 
 fn disjoint(a: &Path, b: &Path) -> Result<()> {
@@ -81,11 +83,18 @@ fn read_regular(path: &Path) -> Result<Option<Vec<u8>>> {
 
 // Preserve the old file until the new copy, including permissions, is ready.
 fn replace(from: &Path, to: &Path, mode: u32) -> Result<()> {
+    replace_with(to, mode, |output| copy_data(&mut File::open(from)?, output))
+}
+
+fn replace_with(
+    to: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<()> {
     let parent = to.parent().context("expected file path")?;
     fs::create_dir_all(parent)?;
     let mut temp = NamedTempFile::new_in(parent)?;
-    let mut input = File::open(from)?;
-    copy_data(&mut input, temp.as_file_mut())?;
+    write(temp.as_file_mut())?;
     temp.as_file()
         .set_permissions(Permissions::from_mode(mode))?;
     temp.persist(to)?;
@@ -162,6 +171,7 @@ impl Batch {
             state,
             references,
             paths: BTreeSet::new(),
+            merged: BTreeMap::new(),
         })
     }
 
@@ -241,7 +251,6 @@ impl Batch {
     }
 
     fn prepare_state(&self) -> Result<()> {
-        use std::io::Write;
         DirBuilder::new()
             .mode(0o700)
             .recursive(true)
@@ -258,23 +267,67 @@ impl Batch {
         Ok(())
     }
 
+    pub(super) fn report(
+        &self,
+        entries: &[Report],
+        policy: &mut super::GenerationUpdate<'_>,
+    ) -> Result<Vec<PathBuf>> {
+        let mut conflicts = Vec::new();
+        for entry in entries {
+            let action = match entry.action {
+                Action::Clean => continue,
+                Action::Install => "install",
+                Action::Update => "update",
+                Action::Record => "record",
+                Action::Local if entry.home.is_none() => "deleted",
+                Action::Local => "local",
+                Action::Conflict if self.merged.contains_key(&entry.path) => "merged",
+                Action::Conflict => {
+                    conflicts.push(entry.path.clone());
+                    "conflict"
+                }
+                Action::Adopt | Action::Restore | Action::SourceMissing => {
+                    unreachable!("not generation actions")
+                }
+            };
+            (policy.report)(action, &entry.path)?;
+        }
+        Ok(conflicts)
+    }
+
     pub(super) fn apply(&self, reports: &[Report]) -> Result<()> {
-        if !reports.iter().any(|entry| {
-            matches!(
-                entry.action,
-                Action::Install | Action::Update | Action::Restore | Action::Record | Action::Adopt
-            )
-        }) {
+        if self.merged.is_empty()
+            && !reports.iter().any(|entry| {
+                matches!(
+                    entry.action,
+                    Action::Install
+                        | Action::Update
+                        | Action::Restore
+                        | Action::Record
+                        | Action::Adopt
+                )
+            })
+        {
             return Ok(());
         }
         self.prepare_state()?;
         for entry in reports {
             let home = self.dst.join(&entry.path);
             let src = &entry.source_path;
+            let mode = || -> io::Result<u32> {
+                Ok(0o600 | (src.metadata()?.permissions().mode() & 0o100))
+            };
             let baseline = match entry.action {
+                Action::Conflict => {
+                    let Some(text) = self.merged.get(&entry.path) else {
+                        continue;
+                    };
+                    replace_with(&home, mode()?, |file| file.write_all(text.as_bytes()))
+                        .with_context(|| format!("merging {home:?}"))?;
+                    src
+                }
                 Action::Install | Action::Update | Action::Restore => {
-                    let mode = 0o600 | (src.metadata()?.permissions().mode() & 0o100);
-                    replace(src, &home, mode).with_context(|| format!("installing {home:?}"))?;
+                    replace(src, &home, mode()?).with_context(|| format!("installing {home:?}"))?;
                     &home
                 }
                 Action::Adopt => {
@@ -285,7 +338,7 @@ impl Batch {
                 Action::Record => src,
                 _ => continue,
             };
-            // Advance last. If interrupted, matching sides converge on retry.
+            // Advance last. A merged copy still differs from its new baseline.
             replace(baseline, &self.base(&entry.path), 0o600)
                 .with_context(|| format!("saving baseline for {home:?}"))?;
         }
@@ -302,15 +355,30 @@ pub(super) struct Migration<'a> {
     pub legacy: Option<&'a Path>,
 }
 
+fn merge(entry: &Report) -> Option<String> {
+    let base = crate::as_text(entry.base.as_deref()?)?;
+    let home = crate::as_text(entry.home.as_deref()?)?;
+    let source = crate::as_text(entry.source.as_deref()?)?;
+    let merged = diffy::merge(base, home, source).ok()?;
+    // If interrupted before recording the source, retry must not
+    // apply an ambiguous hunk twice. A conflict on retry is safe.
+    if let Ok(retry) = diffy::merge(base, &merged, source)
+        && retry != merged
+    {
+        return None;
+    }
+    Some(merged)
+}
+
 pub(super) fn plan(
     editable: &Editable,
     src: &Path,
     dst: &Path,
     manifest: &Path,
     links: &Migration<'_>,
-    update: bool,
+    update: Option<&super::GenerationUpdate<'_>>,
 ) -> Result<(Batch, Vec<Report>)> {
-    let batch = Batch::new(dst, editable)?;
+    let mut batch = Batch::new(dst, editable)?;
     disjoint(&batch.state, manifest)?;
     for rel in links.old.keys().chain(links.new.keys()) {
         disjoint(&batch.state, &dst.join(rel))?;
@@ -319,9 +387,15 @@ pub(super) fn plan(
     for rel in &batch.paths {
         disjoint(manifest, &dst.join(rel))?;
         let entry = batch.inspect(rel, src, None, Some(links))?;
-        if update {
+        if let Some(update) = update {
             ensure!(entry.source.is_some(), "missing editable source: {rel:?}");
-            info!(?rel, action=?entry.action, "Reconciling editable file");
+            if update.merge
+                && entry.action == Action::Conflict
+                && let Some(text) = merge(&entry)
+            {
+                batch.merged.insert(rel.clone(), text);
+            }
+
             reports.push(entry);
         } else if entry.base.is_none() && matches!(entry.action, Action::Install | Action::Record) {
             info!(?rel, action=?entry.action, "Seeding editable file");

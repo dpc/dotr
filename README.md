@@ -145,6 +145,24 @@ stderr and exits 3 after applying independent changes and saving the manifest.
 A dry run reports the same conflicts without writing. Without
 `--update-editable`, `reconcile` leaves tracked editable files alone.
 
+Add `--merge-editable` to `--update-editable` to attempt a three-way line
+merge when both sides have changed. The baseline, installed file, and
+generation file must all exist and contain UTF-8 text. The only allowed
+control characters are tabs and line endings (LF or CRLF). On success,
+`dotr` installs the merged result and records the generation file as the
+baseline so local changes remain visible. Review the result: nonoverlapping
+edits can interact. If conflicts remain, `dotr` leaves the installed bytes
+and baseline untouched and writes no conflict markers.
+
+With `--update-editable`, `dotr` prints the plan to stdout after preflight,
+including with `--dry-run` or `DOTR_LOG=off`. Each line has the form
+`dotr: merged "relative/path"` and shows a Rust debug-quoted path, with no
+file contents. Editable actions are `install`, `update`, `record` (baseline
+only), `local`, `deleted` (local deletion preserved), `merged`, or
+`conflict`. Link actions are `link-create`, `link-replace`, `link-adopt`,
+and `link-prune`. `dotr` skips clean files in the listing. Check the exit
+status: an I/O error can interrupt the plan.
+
 `sync --status`, `sync --diff`, and `sync --show PATH` are read-only.
 `--show` writes only the raw bytes of the selected installed file to stdout
 and leaves the deployment baseline unchanged. Plain `sync` applies safe

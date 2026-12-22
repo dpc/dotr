@@ -24,10 +24,19 @@ use crate::{DOTR_CONFIG_FILE, DirConfig, Dotr, Traverse};
 
 type Links = BTreeMap<PathBuf, PathBuf>;
 
-#[derive(Clone, Copy)]
+/// Generation refresh policy and preflight reporting.
+pub struct GenerationUpdate<'a> {
+    /// Files selected for update.
+    pub editable: &'a Editable,
+    /// Attempt three-way merges for divergent text files.
+    pub merge: bool,
+    /// Receive each non-clean planned action and relative path before writes.
+    pub report: &'a mut dyn FnMut(&str, &Path) -> Result<()>,
+}
+
 enum EditableMode<'a> {
     Seed(&'a Editable),
-    Update(&'a Editable),
+    Update(GenerationUpdate<'a>),
 }
 
 /// Content conflicts left untouched during an editable generation update.
@@ -200,6 +209,7 @@ enum Change {
     Create(PathBuf),
     Replace(PathBuf),
     Prune,
+    Adopt,
 }
 
 fn plan(
@@ -226,7 +236,7 @@ fn plan(
             let matches = |p: &PathBuf| p.as_os_str() == actual.as_os_str();
             if target.is_some_and(matches) {
                 if !old.get(rel).is_some_and(matches) {
-                    info!(?path, target = ?actual, "Adopting matching link");
+                    changes.insert(path, Change::Adopt);
                 }
                 continue;
             }
@@ -247,10 +257,19 @@ fn plan(
 }
 
 impl Change {
+    const fn action(&self) -> &'static str {
+        match self {
+            Self::Create(_) => "link-create",
+            Self::Replace(_) => "link-replace",
+            Self::Prune => "link-prune",
+            Self::Adopt => "link-adopt",
+        }
+    }
+
     fn target(&self) -> Option<&Path> {
         match self {
             Self::Create(target) | Self::Replace(target) => Some(target),
-            Self::Prune => None,
+            Self::Prune | Self::Adopt => None,
         }
     }
 
@@ -378,7 +397,36 @@ impl Dotr {
             manifest,
             link_root,
             legacy_src_dir,
-            Some(EditableMode::Update(editable)),
+            Some(EditableMode::Update(GenerationUpdate {
+                editable,
+                merge: false,
+                report: &mut |_, _| Ok(()),
+            })),
+        )
+    }
+
+    /// Refresh editable copies with optional text merges and a path-only plan.
+    /// Merged copies retain the generation contents as their baseline.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::reconcile_update_editable`]. Reporting errors abort before writes.
+    pub fn reconcile_generation_update(
+        &self,
+        src: &Path,
+        dst: &Path,
+        manifest: &Path,
+        link_root: Option<&Path>,
+        legacy_src_dir: Option<&Path>,
+        update: GenerationUpdate<'_>,
+    ) -> Result<()> {
+        self.reconcile_generation(
+            src,
+            dst,
+            manifest,
+            link_root,
+            legacy_src_dir,
+            Some(EditableMode::Update(update)),
         )
     }
 
@@ -422,9 +470,11 @@ impl Dotr {
             "expected a manifest filename"
         );
         let file = absolute(manifest)?;
-        let selection = editable.map(|mode| match mode {
-            EditableMode::Seed(selection) | EditableMode::Update(selection) => selection,
-        });
+        let (selection, mut update) = match editable {
+            Some(EditableMode::Seed(selection)) => (Some(selection), None),
+            Some(EditableMode::Update(policy)) => (Some(policy.editable), Some(policy)),
+            None => (None, None),
+        };
         // An unresolved alias could itself be a stale link about to be pruned.
         for base in [&src, &source_path, &absolute(&root)?] {
             if let Some(selection) = selection {
@@ -447,24 +497,13 @@ impl Dotr {
         let replace_manifest = old.is_some();
         let mut old = old.unwrap_or_default();
         let (mut new, _) = scan(&src, &root)?;
-        let mut conflicts = Vec::new();
         let copies = if let Some(selection) = selection {
             let links = Migration {
                 old: &old,
                 new: &new,
                 legacy: legacy_src_dir,
             };
-            let update = matches!(editable, Some(EditableMode::Update(_)));
-            let copies = editable::plan(selection, &src, &dst, &file, &links, update)?;
-            if update {
-                conflicts.extend(
-                    copies
-                        .1
-                        .iter()
-                        .filter(|entry| entry.action == editable::Action::Conflict)
-                        .map(|entry| entry.path.clone()),
-                );
-            }
+            let copies = editable::plan(selection, &src, &dst, &file, &links, update.as_ref())?;
             for path in &selection.paths {
                 old.remove(path);
                 new.remove(path);
@@ -475,11 +514,18 @@ impl Dotr {
         };
         let changes = plan(&dst, &file, &old, &new, legacy_src_dir)?;
         let state = Manifest {
-            destination: dst,
+            destination: dst.clone(),
             links: new.into_iter().collect(),
         };
         let bytes = serde_json::to_vec_pretty(&state)?;
+        let conflicts = match (&mut update, &copies) {
+            (Some(policy), Some((batch, entries))) => batch.report(entries, policy)?,
+            _ => Vec::new(),
+        };
         for (path, change) in &changes {
+            if let Some(policy) = &mut update {
+                (policy.report)(change.action(), path.strip_prefix(&dst)?)?;
+            }
             info!(?path, target = ?change.target(), dry_run = self.dry_run, "Reconciling link");
         }
         if !self.dry_run {

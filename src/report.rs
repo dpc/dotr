@@ -1,6 +1,6 @@
 use std::{borrow::Cow, io, path::Path};
 
-use dotr::{Action, Report};
+use dotr::{Action, Report, as_text};
 use similar::TextDiff;
 
 /// Write one editable file's status and, when requested, its diffs.
@@ -108,20 +108,6 @@ fn display_path(path: &Path) -> Cow<'_, str> {
         }
         _ => format!("{path:?}").into(),
     }
-}
-
-fn as_text(bytes: &[u8]) -> Option<&str> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    // Leave terminal control bytes out of the report. Tabs, newlines, and CRLF
-    // line endings are ordinary text.
-    text.split_inclusive('\n')
-        .all(|line| {
-            let line = line.strip_suffix("\r\n").unwrap_or(line);
-            !line
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\t' | '\n'))
-        })
-        .then_some(text)
 }
 
 /// Show changes to both sides, omitting unchanged files.

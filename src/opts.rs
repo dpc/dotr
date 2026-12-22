@@ -23,6 +23,9 @@ pub struct Reconcile {
     /// Refresh unmodified editable copies; exit 3 on content conflicts
     #[arg(long, requires = "selection")]
     pub update_editable: bool,
+    /// Merge divergent editable text against the saved baseline
+    #[arg(long, requires = "update_editable")]
+    pub merge_editable: bool,
     /// JSON state file for this destination and dotfile tree
     #[arg(long)]
     pub manifest: PathBuf,

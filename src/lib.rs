@@ -1,8 +1,8 @@
 //! Install writable dotfiles and compare source, installed files and baselines.
 
 mod reconcile;
-pub use reconcile::EditableConflicts;
 pub use reconcile::editable::{Action, Comparison, Editable, Inspection, Report, SyncMode};
+pub use reconcile::{EditableConflicts, GenerationUpdate};
 
 use std::path::PathBuf;
 
@@ -62,4 +62,20 @@ impl Dotr {
         self.dry_run = true;
         self
     }
+}
+
+/// Recognize UTF-8 text suitable for display and line merging.
+#[must_use]
+pub fn as_text(bytes: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    // Leave terminal control bytes out of the report. Tabs, newlines, and CRLF
+    // line endings are ordinary text.
+    text.split_inclusive('\n')
+        .all(|line| {
+            let line = line.strip_suffix("\r\n").unwrap_or(line);
+            !line
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\n'))
+        })
+        .then_some(text)
 }

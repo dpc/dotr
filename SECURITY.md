@@ -112,6 +112,9 @@ stdout. Treat that output as sensitive if the file contains secrets.
 
 `dotr` replaces each file atomically, but it does not group changes into
 a transaction. After an interruption, inspect both sides and retry the same
-operation. Back up your files before `--adopt` or `--restore`; both overwrite
+operation. If interrupted between installing a merge and saving its baseline,
+a retry may report a conflict (exit 3). Inspect the merged file and resolve
+the conflict manually before switching generations.
+Back up your files before `--adopt` or `--restore`; both overwrite
 one side even when both sides changed. Neither `sync` nor `reconcile` accepts
 `--force`.

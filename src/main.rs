@@ -146,6 +146,7 @@ fn reconcile(
         all_editable,
         link_path,
         update_editable,
+        merge_editable,
         manifest,
         link_root,
         legacy_src_dir,
@@ -162,13 +163,21 @@ fn reconcile(
         state_dir,
     });
     if update_editable {
-        dotr.reconcile_update_editable(
+        dotr.reconcile_generation_update(
             src,
             dst,
             &manifest,
             link_root.as_deref(),
             legacy_src_dir.as_deref(),
-            editable.as_ref().context("missing editable selection")?,
+            dotr::GenerationUpdate {
+                editable: editable.as_ref().context("missing editable selection")?,
+                merge: merge_editable,
+                report: &mut |action, path| {
+                    #[allow(clippy::unnecessary_debug_formatting)]
+                    writeln!(io::stdout().lock(), "dotr: {action} {path:?}")
+                        .context("writing generation plan")
+                },
+            },
         )
     } else {
         dotr.reconcile_editable(

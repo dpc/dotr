@@ -772,12 +772,19 @@ fn generation_update_preserves_edits_and_deletions_and_commits_safe_changes() {
         write(s.src.join(rel), "original generation");
     }
     symlink("first", s.src.join("link")).unwrap();
-    assert_success(&run(&[]));
+    let first = run(&[]);
+    assert_success(&first);
+    assert!(first.stdout.ends_with(b"dotr: link-create \"link\"\n"));
     // Older state directories remain usable across generation updates.
     fs::rename(state.join("current"), state.join("base")).unwrap();
     write(s.dst.join("edited"), "private local edit");
     fs::remove_file(s.dst.join("deleted")).unwrap();
-    assert_success(&run(&[]));
+    let local = run(&[]);
+    assert_success(&local);
+    assert_eq!(
+        local.stdout,
+        b"dotr: deleted \"deleted\"\ndotr: local \"edited\"\n"
+    );
     assert_missing(s.dst.join("deleted"));
 
     let manifest = fs::read(s.manifest()).unwrap();
@@ -797,7 +804,7 @@ fn generation_update_preserves_edits_and_deletions_and_commits_safe_changes() {
         );
         assert!(stderr(result).contains(r#"["deleted", "edited"]"#));
         assert!(!stderr(result).contains("private local edit"));
-        assert!(result.stdout.is_empty());
+        assert_eq!(result.stdout,b"dotr: update \"clean\"\ndotr: record \"converged\"\ndotr: conflict \"deleted\"\ndotr: conflict \"edited\"\ndotr: link-replace \"link\"\n");
     };
     assert_conflicts(&run(&["--dry-run"]));
     assert_eq!(fs::read(s.manifest()).unwrap(), manifest);
@@ -1326,4 +1333,114 @@ fn legacy_baselines_protect_local_deletions() {
     assert_missing(s.dst.join("old"));
     assert_missing(current);
     assert_eq!(fs::read(legacy.join("new")).unwrap(), b"additional");
+}
+
+#[test]
+fn generation_merge_preserves_local_delta_across_updates_and_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = Sandbox::new();
+    let rel = "config\nname";
+    let state = s.dst.join("state/editable");
+    let base = state.join("current").join(rel);
+    let src = s.src.join(rel);
+    let home = s.dst.join(rel);
+    let run = |flags: &[&str], options: &[&str]| {
+        s.reconcile(flags)
+            .env("DOTR_LOG", "off")
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--all-editable")
+            .args(options)
+            .output()
+            .unwrap()
+    };
+    let merge = ["--update-editable", "--merge-editable"];
+    let original = "default\r\nanchor\r\nv1";
+    write(&src, original);
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(run(&[], &["--merge-editable"]).status.code(), Some(2));
+    let install = run(&[], &merge);
+    assert_success(&install);
+    assert_eq!(install.stdout, b"dotr: install \"config\\nname\"\n");
+    assert!(run(&[], &merge).stdout.is_empty());
+    let local = "private\r\nanchor\r\nv1";
+    write(&home, local);
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+    let v2 = "default\r\nanchor\r\nv2";
+    write(&src, v2);
+    assert_eq!(run(&[], &["--update-editable"]).status.code(), Some(3));
+    let dry = run(&["--dry-run"], &merge);
+    assert_success(&dry);
+    assert_eq!(dry.stdout, b"dotr: merged \"config\\nname\"\n");
+    assert_eq!(fs::read(&home).unwrap(), local.as_bytes());
+    assert_eq!(fs::read(&base).unwrap(), original.as_bytes());
+    for version in ["v2", "v3", "v1"] {
+        let generation = format!("default\r\nanchor\r\n{version}");
+        write(&src, &generation);
+        let applied = run(&[], &merge);
+        assert_success(&applied);
+        assert_eq!(applied.stdout, dry.stdout);
+        assert_eq!(fs::read_to_string(&base).unwrap(), generation);
+        assert_eq!(
+            fs::read_to_string(&home).unwrap(),
+            format!("private\r\nanchor\r\n{version}")
+        );
+        assert_eq!(home.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(run(&[], &merge).stdout, b"dotr: local \"config\\nname\"\n");
+    }
+    // Simulate interruption after writing the merged home but before recording v2.
+    write(&src, v2);
+    write(&home, "private\r\nanchor\r\nv2");
+    let retry = run(&[], &merge);
+    assert_success(&retry);
+    assert_eq!(fs::read_to_string(home).unwrap(), "private\r\nanchor\r\nv2");
+    assert_eq!(fs::read_to_string(base).unwrap(), v2);
+}
+
+#[test]
+fn generation_merge_leaves_unresolved_files_and_baselines_untouched() {
+    let s = Sandbox::new();
+    let state = s.dst.join("state/editable");
+    let run = || {
+        s.reconcile(&[])
+            .env("DOTR_LOG", "off")
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["--all-editable", "--update-editable", "--merge-editable"])
+            .output()
+            .unwrap()
+    };
+    let original = "default\nanchor\nold\n";
+    let edits = [
+        ("binary", b"\xff\nanchor\nold\n".as_slice()),
+        ("nul", b"private\0\nanchor\nold\n"),
+        ("overlap", b"default\nanchor\nprivate\n"),
+    ];
+    for (path, _) in edits {
+        write(s.src.join(path), original);
+    }
+    symlink("old", s.src.join("remove")).unwrap();
+    assert_success(&run());
+    fs::remove_file(s.src.join("remove")).unwrap();
+    symlink("new", s.src.join("existing")).unwrap();
+    symlink("new", s.dst.join("existing")).unwrap();
+    for (path, bytes) in edits {
+        fs::write(s.dst.join(path), bytes).unwrap();
+        write(s.src.join(path), "default\nanchor\nnew\n");
+    }
+    write(s.src.join("untracked"), "default\nanchor\nnew\n");
+    write(s.dst.join("untracked"), "private\nanchor\nold\n");
+    let output = run();
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.stdout,b"dotr: conflict \"binary\"\ndotr: conflict \"nul\"\ndotr: conflict \"overlap\"\ndotr: conflict \"untracked\"\ndotr: link-adopt \"existing\"\ndotr: link-prune \"remove\"\n");
+    for (path, bytes) in edits {
+        assert_eq!(fs::read(s.dst.join(path)).unwrap(), bytes);
+        assert_eq!(
+            fs::read_to_string(state.join("current").join(path)).unwrap(),
+            original
+        );
+    }
+    assert_missing(state.join("current/untracked"));
+    assert_missing(s.dst.join("remove"));
 }
