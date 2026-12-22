@@ -10,6 +10,36 @@ pub struct Install {
     pub state_dir: Option<PathBuf>,
 }
 
+/// Settings for generation reconciliation.
+#[derive(clap::Args)]
+#[command(group(ArgGroup::new("selection").args(["editable", "all_editable"])))]
+pub struct Reconcile {
+    /// Select every regular file except explicit link paths
+    #[arg(long, requires = "state_dir")]
+    pub all_editable: bool,
+    /// Keep this relative file or subtree linked (repeatable)
+    #[arg(long, requires = "all_editable", value_name = "PREFIX")]
+    pub link_path: Vec<PathBuf>,
+    /// Refresh unmodified editable copies; exit 3 on content conflicts
+    #[arg(long, requires = "selection")]
+    pub update_editable: bool,
+    /// JSON state file for this destination and dotfile tree
+    #[arg(long)]
+    pub manifest: PathBuf,
+    /// Absolute target prefix instead of the unresolved source path
+    #[arg(long)]
+    pub link_root: Option<PathBuf>,
+    /// Also replace exact links into this absolute legacy root at desired paths
+    #[arg(long)]
+    pub legacy_src_dir: Option<PathBuf>,
+    /// Install this source-relative file as an editable copy (repeatable)
+    #[arg(long, value_name = "RELPATH", requires = "state_dir")]
+    pub editable: Vec<PathBuf>,
+    /// Directory for saved editable-file baselines
+    #[arg(long, value_name = "DIR", requires = "selection")]
+    pub state_dir: Option<PathBuf>,
+}
+
 /// An operation to perform on a dotfile tree.
 #[derive(Subcommand)]
 pub enum Command {
@@ -37,33 +67,10 @@ pub enum Command {
     /// Overwrite one installed file from source and record the baseline
     Restore(Transfer),
     /// Synchronize managed links and install editable files for this generation
-    #[command(group(ArgGroup::new("selection").args(["editable", "all_editable"])))]
-    Reconcile {
-        /// Seed every regular file except explicit link paths
-        #[arg(long, requires = "state_dir")]
-        all_editable: bool,
-        /// Keep this relative file or subtree linked (repeatable)
-        #[arg(long, requires = "all_editable", value_name = "PREFIX")]
-        link_path: Vec<PathBuf>,
-        /// JSON state file for this destination and dotfile tree
-        #[arg(long)]
-        manifest: PathBuf,
-        /// Absolute target prefix instead of the unresolved source path
-        #[arg(long)]
-        link_root: Option<PathBuf>,
-        /// Also replace exact links into this absolute legacy root at desired paths
-        #[arg(long)]
-        legacy_src_dir: Option<PathBuf>,
-        /// Install this source-relative file as an editable copy (repeatable)
-        #[arg(long, value_name = "RELPATH", requires = "state_dir")]
-        editable: Vec<PathBuf>,
-        /// Directory for saved editable-file baselines
-        #[arg(long, value_name = "DIR", requires = "selection")]
-        state_dir: Option<PathBuf>,
-    },
+    Reconcile(Reconcile),
     /// Update editable dotfiles from a checkout and report local changes
     #[command(
-        group(ArgGroup::new("sync_mode").args(["diff", "status", "adopt", "restore"])),
+        group(ArgGroup::new("sync_mode").args(["diff", "status", "show", "adopt", "restore"])),
         after_help = "Activate editable files with reconcile first. Sync updates unmodified home \
             files and leaves conflicting files untouched. Diffs print file contents to stdout."
     )]
@@ -93,6 +100,9 @@ pub enum Command {
         /// Show status without printing diffs or updating any files
         #[arg(long)]
         status: bool,
+        /// Print the installed file's raw bytes without changing any files
+        #[arg(long, value_name = "RELPATH")]
+        show: Option<PathBuf>,
         /// Copy this home file back to its checkout location
         #[arg(long, value_name = "RELPATH")]
         adopt: Option<PathBuf>,

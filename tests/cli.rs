@@ -748,6 +748,174 @@ fn activation_converts_a_recorded_link_once_and_preserves_local_deletions() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verify conflict preflight, partial apply, and rollback on the same state"
+)]
+fn generation_update_preserves_edits_and_deletions_and_commits_safe_changes() {
+    let s = Sandbox::new();
+    let state = s.dst.join("state/editable");
+    let alias = s.home.join("generation");
+    symlink(&s.src, &alias).unwrap();
+    let run = |flags: &[&str]| {
+        s.operation_command("reconcile", flags, &alias, &s.dst)
+            .env("DOTR_LOG", "off")
+            .arg("--manifest")
+            .arg(s.manifest())
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["--all-editable", "--update-editable"])
+            .output()
+            .unwrap()
+    };
+    for rel in ["clean", "edited", "deleted", "converged", "retired"] {
+        write(s.src.join(rel), "original generation");
+    }
+    symlink("first", s.src.join("link")).unwrap();
+    assert_success(&run(&[]));
+    // Older state directories remain usable across generation updates.
+    fs::rename(state.join("current"), state.join("base")).unwrap();
+    write(s.dst.join("edited"), "private local edit");
+    fs::remove_file(s.dst.join("deleted")).unwrap();
+    assert_success(&run(&[]));
+    assert_missing(s.dst.join("deleted"));
+
+    let manifest = fs::read(s.manifest()).unwrap();
+    write(s.dst.join("converged"), "same independently");
+    write(s.src.join("converged"), "same independently");
+    for rel in ["clean", "edited", "deleted"] {
+        write(s.src.join(rel), "new generation");
+    }
+    fs::remove_file(s.src.join("retired")).unwrap();
+    fs::remove_file(s.src.join("link")).unwrap();
+    symlink("second", s.src.join("link")).unwrap();
+    let assert_conflicts = |result: &Output| {
+        assert_eq!(result.status.code(), Some(3), "{}", stderr(result));
+        assert_eq!(
+            stderr(result).matches("unresolved editable files").count(),
+            1
+        );
+        assert!(stderr(result).contains(r#"["deleted", "edited"]"#));
+        assert!(!stderr(result).contains("private local edit"));
+        assert!(result.stdout.is_empty());
+    };
+    assert_conflicts(&run(&["--dry-run"]));
+    assert_eq!(fs::read(s.manifest()).unwrap(), manifest);
+    assert_eq!(
+        fs::read(s.dst.join("clean")).unwrap(),
+        b"original generation"
+    );
+    assert_eq!(
+        fs::read(state.join("base/converged")).unwrap(),
+        b"original generation"
+    );
+    assert_symlink(s.dst.join("link"), "first");
+
+    symlink("unexpected", s.dst.join("outside")).unwrap();
+    write(s.src.join("outside"), "cannot migrate this link");
+    assert_error(&run(&[]), "unexpected editable symlink");
+    assert_eq!(fs::read(s.manifest()).unwrap(), manifest);
+    assert_eq!(
+        fs::read(s.dst.join("clean")).unwrap(),
+        b"original generation"
+    );
+    fs::remove_file(s.src.join("outside")).unwrap();
+    fs::remove_file(s.dst.join("outside")).unwrap();
+
+    assert_conflicts(&run(&[]));
+    assert_ne!(fs::read(s.manifest()).unwrap(), manifest);
+    assert_symlink(s.dst.join("link"), "second");
+    assert_eq!(fs::read(s.dst.join("clean")).unwrap(), b"new generation");
+    assert_eq!(
+        fs::read(state.join("base/clean")).unwrap(),
+        b"new generation"
+    );
+    assert_eq!(
+        fs::read(state.join("base/converged")).unwrap(),
+        b"same independently"
+    );
+    assert_eq!(
+        fs::read(s.dst.join("edited")).unwrap(),
+        b"private local edit"
+    );
+    assert_missing(s.dst.join("deleted"));
+    assert_missing(state.join("current"));
+    for rel in ["edited", "deleted", "retired"] {
+        assert_eq!(
+            fs::read(state.join("base").join(rel)).unwrap(),
+            b"original generation"
+        );
+    }
+    assert_eq!(
+        fs::read(s.dst.join("retired")).unwrap(),
+        b"original generation"
+    );
+
+    // Rolling back restores the unmodified copy but still preserves local changes.
+    for rel in ["clean", "edited", "deleted"] {
+        write(s.src.join(rel), "original generation");
+    }
+    assert_success(&run(&[]));
+    assert_eq!(
+        fs::read(s.dst.join("clean")).unwrap(),
+        b"original generation"
+    );
+    assert_eq!(
+        fs::read(s.dst.join("edited")).unwrap(),
+        b"private local edit"
+    );
+    assert_missing(s.dst.join("deleted"));
+}
+
+#[test]
+fn sync_show_reads_only_the_exact_selected_regular_file_without_advancing_state() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
+    let s = Sandbox::new();
+    let src = s.src.join("config");
+    let home = s.dst.join("config");
+    write(&src, "approved bytes");
+    s.activate();
+    let baseline = s.dst.join("state/editable/current/config");
+    let edited = b"outside the sandbox\0\xff";
+    fs::write(&home, edited).unwrap();
+    write(s.dst.join("other"), "unmanaged");
+    let shown = s.sync(&["--show", "config"]);
+    assert_success(&shown);
+    assert_eq!(shown.stdout, edited);
+    // A short capture without a newline must still report a flush failure.
+    let (reader, writer) = UnixStream::pair().unwrap();
+    drop(reader);
+    let broken_output = s
+        .editable("sync", &[])
+        .args(["--show", "config"])
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .output()
+        .unwrap();
+    assert_error(&broken_output, "could not write installed contents");
+    assert_eq!(fs::read(&src).unwrap(), b"approved bytes");
+    assert_eq!(fs::read(&baseline).unwrap(), b"approved bytes");
+    assert_eq!(fs::read(&home).unwrap(), edited);
+    assert_success(
+        &s.editable("reconcile", &[])
+            .arg("--update-editable")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(fs::read(&home).unwrap(), edited);
+    assert_error(&s.sync(&["--show", "other"]), "not editable");
+    assert_error(&s.sync(&["--show", "config/."]), "invalid selection");
+    fs::remove_file(&home).unwrap();
+    assert_error(&s.sync(&["--show", "config"]), "missing installed file");
+    symlink(&src, &home).unwrap();
+    let output = s.sync(&["--show", "config"]);
+    assert_error(&output, "expected a regular file");
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
 fn checkout_reports_both_sides_and_adopts_only_into_the_effective_source() {
     let s = Sandbox::new();
     let src = s.src.join("config");

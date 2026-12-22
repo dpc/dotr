@@ -107,6 +107,9 @@ potentially sensitive diffs to stdout, including with `--dry-run` or when
 you redirect the output. Use `--status` to see paths and actions alone.
 Before adopting private changes, check which checkout file will receive them.
 
+`sync --show PATH` prints the raw bytes of the selected installed file to
+stdout. Treat that output as sensitive if the file contains secrets.
+
 `dotr` replaces each file atomically, but it does not group changes into
 a transaction. After an interruption, inspect both sides and retry the same
 operation. Back up your files before `--adopt` or `--restore`; both overwrite

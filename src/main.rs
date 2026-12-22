@@ -3,11 +3,14 @@
 mod opts;
 mod report;
 
-use std::{io, process};
+use std::{
+    io::{self, Write as _},
+    process,
+};
 
 use anyhow::Context;
 use clap::Parser;
-use dotr::{Dotr, Editable, Inspection, SyncMode};
+use dotr::{Dotr, Editable, EditableConflicts, Inspection, SyncMode};
 use tracing_subscriber::{EnvFilter, FmtSubscriber, filter::LevelFilter};
 
 fn init_tracing(verbosity: u8) -> anyhow::Result<()> {
@@ -127,37 +130,57 @@ fn dispatch(opts: opts::Options, dotr: Dotr) -> anyhow::Result<()> {
                 opts.dry_run,
             )?;
         }
-        opts::Command::Reconcile {
-            all_editable,
-            link_path,
-            manifest,
-            link_root,
-            legacy_src_dir,
-            editable,
-            state_dir,
-        } => {
-            let editable = if all_editable {
-                Editable::generation(&opts.src_dir, &link_path)?
-            } else {
-                editable
-            };
-            let editable = state_dir.map(|state_dir| Editable {
-                paths: editable,
-                state_dir,
-            });
-            dotr.reconcile_editable(
-                &opts.src_dir,
-                &opts.dst_dir,
-                &manifest,
-                link_root.as_deref(),
-                legacy_src_dir.as_deref(),
-                editable.as_ref(),
-            )
-            .context("reconcile failed")?;
-        }
+        opts::Command::Reconcile(args) => reconcile(&dotr, &opts.src_dir, &opts.dst_dir, args)?,
         opts::Command::Sync { .. } => sync(opts, &dotr)?,
     }
     Ok(())
+}
+
+fn reconcile(
+    dotr: &Dotr,
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    args: opts::Reconcile,
+) -> anyhow::Result<()> {
+    let opts::Reconcile {
+        all_editable,
+        link_path,
+        update_editable,
+        manifest,
+        link_root,
+        legacy_src_dir,
+        editable,
+        state_dir,
+    } = args;
+    let editable = if all_editable {
+        Editable::generation(src, &link_path)?
+    } else {
+        editable
+    };
+    let editable = state_dir.map(|state_dir| Editable {
+        paths: editable,
+        state_dir,
+    });
+    if update_editable {
+        dotr.reconcile_update_editable(
+            src,
+            dst,
+            &manifest,
+            link_root.as_deref(),
+            legacy_src_dir.as_deref(),
+            editable.as_ref().context("missing editable selection")?,
+        )
+    } else {
+        dotr.reconcile_editable(
+            src,
+            dst,
+            &manifest,
+            link_root.as_deref(),
+            legacy_src_dir.as_deref(),
+            editable.as_ref(),
+        )
+    }
+    .context("reconcile failed")
 }
 
 fn sync(opts: opts::Options, dotr: &Dotr) -> anyhow::Result<()> {
@@ -169,6 +192,7 @@ fn sync(opts: opts::Options, dotr: &Dotr) -> anyhow::Result<()> {
         overlay_dir,
         diff,
         status,
+        show,
         adopt,
         restore,
     } = opts.command
@@ -180,11 +204,12 @@ fn sync(opts: opts::Options, dotr: &Dotr) -> anyhow::Result<()> {
     } else {
         editable
     };
-    let mode = match (adopt, restore, diff, status) {
-        (Some(path), _, _, _) => SyncMode::Adopt(path),
-        (_, Some(path), _, _) => SyncMode::Restore(path),
-        (_, _, true, _) => SyncMode::Diff,
-        (_, _, _, true) => SyncMode::Status,
+    let mode = match (adopt, restore, show, diff, status) {
+        (Some(path), _, _, _, _) => SyncMode::Adopt(path),
+        (_, Some(path), _, _, _) => SyncMode::Restore(path),
+        (_, _, Some(path), _, _) => SyncMode::Show(path),
+        (_, _, _, true, _) => SyncMode::Diff,
+        (_, _, _, _, true) => SyncMode::Status,
         _ => SyncMode::Sync,
     };
     let show_diffs = !status;
@@ -202,8 +227,14 @@ fn sync(opts: opts::Options, dotr: &Dotr) -> anyhow::Result<()> {
         overlay_dir.as_deref(),
         &mode,
         |item| {
-            report::write(&mut out, item, show_diffs, preview)
-                .context("could not write sync report")
+            if matches!(mode, SyncMode::Show(_)) {
+                out.write_all(item.home.as_deref().context("missing installed file")?)
+                    .and_then(|()| out.flush())
+                    .context("could not write installed contents")
+            } else {
+                report::write(&mut out, item, show_diffs, preview)
+                    .context("could not write sync report")
+            }
         },
     )
     .context("sync failed")?;
@@ -216,7 +247,11 @@ fn main() {
         // `{:#}` prints the whole context chain; plain `{error}` would show only
         // the outermost context and hide the filesystem error underneath.
         eprintln!("Error: {error:#}");
-        process::exit(-1);
+        process::exit(if error.is::<EditableConflicts>() {
+            3
+        } else {
+            -1
+        });
     }
 }
 

@@ -91,16 +91,33 @@ has no effect. Invalid nested configuration fails the scan.
 
 ## Generation activation and checkout sync
 
-For generation-based setups, keep using `reconcile` to manage generation links.
-You can also use it to seed writable copies at activation time, then use
-`sync` against a live checkout without rebuilding the generation:
+If you manage your dotfiles in a checkout such as `~/nix` and deploy through
+generations, use `reconcile` to manage links and install writable copies from
+the approved generation. You can make temporary edits to those copies in your
+home directory without changing the checkout. Use `sync --status` to check what
+changed and `sync --show PATH` to capture the installed file for review before
+bringing edits back into the checkout:
 
 ```sh
 state="$HOME/.local/state/dotr"
 dotr --src-dir /etc/dot --dst-dir "$HOME" reconcile \
   --manifest "$state/dot.json" --state-dir "$state/editable" \
-  --all-editable --link-path bin
+  --all-editable --link-path bin --update-editable
 
+# Use the real generation directory, not a symlink to it, as the sync source.
+generation="$(realpath /etc/dot)"
+dotr --src-dir "$generation" --dst-dir "$HOME" sync \
+  --state-dir "$state/editable" --editable-from "$generation" \
+  --link-path bin --status
+dotr --src-dir "$generation" --dst-dir "$HOME" sync \
+  --state-dir "$state/editable" --editable-from "$generation" \
+  --link-path bin --show .config/helix/config.toml
+```
+
+If you deploy directly from a live checkout, point `sync` at that checkout to
+review and apply changes without rebuilding a generation:
+
+```sh
 sync_dot() {
   dotr --src-dir "$HOME/dotfiles" --dst-dir "$HOME" sync \
     --state-dir "$state/editable" --editable-from /etc/dot --link-path bin "$@"
@@ -120,13 +137,23 @@ selection. Without an editable selection `reconcile` manages only generation
 links.
 
 `reconcile` seeds missing untracked files and converts exact managed, desired
-or legacy links. It leaves tracked editable files alone, even when you roll
-back to an older generation or have deleted the installed file. `sync` applies
-safe changes like `install` and prints diffs, calling the installed side “home”
-and the source “checkout”. Missing source files conflict. `--status` and
-`--diff` are read-only. Use `--adopt PATH` or `--restore PATH` to resolve a
-file. `--overlay-dir DIR` prefers a host checkout over the shared checkout,
-including as the target of adoption.
+or legacy links. With `--update-editable`, it also refreshes unmodified copies
+on every activation, including rollbacks. It preserves local edits and
+deletions. If both sides changed differently, or a pre-existing file has no
+baseline and differs from the generation, it reports the conflicting paths on
+stderr and exits 3 after applying independent changes and saving the manifest.
+A dry run reports the same conflicts without writing. Without
+`--update-editable`, `reconcile` leaves tracked editable files alone.
+
+`sync --status`, `sync --diff`, and `sync --show PATH` are read-only.
+`--show` writes only the raw bytes of the selected installed file to stdout
+and leaves the deployment baseline unchanged. Plain `sync` applies safe
+changes like `install` and prints diffs. In the output, “home” is the installed
+side and “checkout” is the source. Missing source files conflict.
+Use `--adopt PATH` or `--restore PATH` to overwrite one side and advance the
+baseline.
+`--overlay-dir DIR` prefers a host checkout over the shared checkout, including
+as the target of adoption.
 
 Keep the same private state and trusted manifest across generations.
 `reconcile` adopts matching links, updates and prunes links matching their

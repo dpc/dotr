@@ -24,6 +24,27 @@ use crate::{DOTR_CONFIG_FILE, DirConfig, Dotr, Traverse};
 
 type Links = BTreeMap<PathBuf, PathBuf>;
 
+#[derive(Clone, Copy)]
+enum EditableMode<'a> {
+    Seed(&'a Editable),
+    Update(&'a Editable),
+}
+
+/// Content conflicts left untouched during an editable generation update.
+#[derive(Debug)]
+pub struct EditableConflicts {
+    /// Destination-relative paths whose contents need manual reconciliation.
+    pub paths: Vec<PathBuf>,
+}
+
+impl std::fmt::Display for EditableConflicts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unresolved editable files: {:?}", self.paths)
+    }
+}
+
+impl std::error::Error for EditableConflicts {}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -254,6 +275,33 @@ fn absolute(path: &Path) -> Result<PathBuf> {
     Ok(path.components().collect())
 }
 
+fn apply_generation(
+    file: PathBuf,
+    replace_manifest: bool,
+    bytes: &[u8],
+    copies: Option<(editable::Batch, Vec<editable::Report>)>,
+    changes: BTreeMap<PathBuf, Change>,
+) -> Result<()> {
+    let parent = file.parent().context("missing manifest parent")?;
+    fs::create_dir_all(parent)?;
+    let mut temp = NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    if let Some((batch, reports)) = copies {
+        batch.apply(&reports)?;
+    }
+    for (path, change) in changes {
+        change
+            .apply(&path)
+            .with_context(|| format!("updating {path:?}"))?;
+    }
+    if replace_manifest {
+        temp.persist(file)?;
+    } else {
+        temp.persist_noclobber(file)?;
+    }
+    Ok(())
+}
+
 impl Dotr {
     /// Reconciles the source tree with managed symlinks at an existing destination.
     ///
@@ -296,6 +344,53 @@ impl Dotr {
         legacy_src_dir: Option<&Path>,
         editable: Option<&Editable>,
     ) -> Result<()> {
+        self.reconcile_generation(
+            src,
+            dst,
+            manifest,
+            link_root,
+            legacy_src_dir,
+            editable.map(EditableMode::Seed),
+        )
+    }
+
+    /// Like [`Self::reconcile_editable`], but also refresh selected writable
+    /// copies that still match their baselines. Local edits and deletions are
+    /// preserved. Matching source and installed contents advance the baseline.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`EditableConflicts`] after applying independent safe updates
+    /// and saving the manifest (or after a dry run). Structural errors, such
+    /// as an explicitly selected file missing from the source, fail preflight.
+    pub fn reconcile_update_editable(
+        &self,
+        src: &Path,
+        dst: &Path,
+        manifest: &Path,
+        link_root: Option<&Path>,
+        legacy_src_dir: Option<&Path>,
+        editable: &Editable,
+    ) -> Result<()> {
+        self.reconcile_generation(
+            src,
+            dst,
+            manifest,
+            link_root,
+            legacy_src_dir,
+            Some(EditableMode::Update(editable)),
+        )
+    }
+
+    fn reconcile_generation(
+        &self,
+        src: &Path,
+        dst: &Path,
+        manifest: &Path,
+        link_root: Option<&Path>,
+        legacy_src_dir: Option<&Path>,
+        editable: Option<EditableMode<'_>>,
+    ) -> Result<()> {
         ensure!(!self.force, "reconcile does not support --force");
         let root = match link_root {
             Some(root) => root.to_owned(),
@@ -327,9 +422,12 @@ impl Dotr {
             "expected a manifest filename"
         );
         let file = absolute(manifest)?;
+        let selection = editable.map(|mode| match mode {
+            EditableMode::Seed(selection) | EditableMode::Update(selection) => selection,
+        });
         // An unresolved alias could itself be a stale link about to be pruned.
         for base in [&src, &source_path, &absolute(&root)?] {
-            if let Some(selection) = editable {
+            if let Some(selection) = selection {
                 let state = absolute(&selection.state_dir)?;
                 ensure!(
                     !state.starts_with(base) && !base.starts_with(&state),
@@ -349,13 +447,24 @@ impl Dotr {
         let replace_manifest = old.is_some();
         let mut old = old.unwrap_or_default();
         let (mut new, _) = scan(&src, &root)?;
-        let copies = if let Some(selection) = editable {
+        let mut conflicts = Vec::new();
+        let copies = if let Some(selection) = selection {
             let links = Migration {
                 old: &old,
                 new: &new,
                 legacy: legacy_src_dir,
             };
-            let copies = editable::seed(selection, &src, &dst, &file, &links)?;
+            let update = matches!(editable, Some(EditableMode::Update(_)));
+            let copies = editable::plan(selection, &src, &dst, &file, &links, update)?;
+            if update {
+                conflicts.extend(
+                    copies
+                        .1
+                        .iter()
+                        .filter(|entry| entry.action == editable::Action::Conflict)
+                        .map(|entry| entry.path.clone()),
+                );
+            }
             for path in &selection.paths {
                 old.remove(path);
                 new.remove(path);
@@ -373,25 +482,11 @@ impl Dotr {
         for (path, change) in &changes {
             info!(?path, target = ?change.target(), dry_run = self.dry_run, "Reconciling link");
         }
-        if self.dry_run {
-            return Ok(());
+        if !self.dry_run {
+            apply_generation(file, replace_manifest, &bytes, copies, changes)?;
         }
-        let parent = file.parent().context("missing manifest parent")?;
-        fs::create_dir_all(parent)?;
-        let mut temp = NamedTempFile::new_in(parent)?;
-        temp.write_all(&bytes)?;
-        if let Some((batch, reports)) = copies {
-            batch.apply(&reports)?;
-        }
-        for (path, change) in changes {
-            change
-                .apply(&path)
-                .with_context(|| format!("updating {path:?}"))?;
-        }
-        if replace_manifest {
-            temp.persist(file)?;
-        } else {
-            temp.persist_noclobber(file)?;
+        if !conflicts.is_empty() {
+            return Err(EditableConflicts { paths: conflicts }.into());
         }
         Ok(())
     }

@@ -1,6 +1,7 @@
 //! Install writable dotfiles and compare source, installed files and baselines.
 
 mod reconcile;
+pub use reconcile::EditableConflicts;
 pub use reconcile::editable::{Action, Comparison, Editable, Inspection, Report, SyncMode};
 
 use std::path::PathBuf;

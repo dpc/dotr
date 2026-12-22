@@ -41,6 +41,8 @@ pub enum SyncMode {
     Status,
     /// Inspect with a content preview.
     Diff,
+    /// Read one existing local file without writing.
+    Show(PathBuf),
     /// Overwrite one existing source with the local file.
     Adopt(PathBuf),
     /// Overwrite one local file from the effective source.
@@ -300,12 +302,13 @@ pub(super) struct Migration<'a> {
     pub legacy: Option<&'a Path>,
 }
 
-pub(super) fn seed(
+pub(super) fn plan(
     editable: &Editable,
     src: &Path,
     dst: &Path,
     manifest: &Path,
     links: &Migration<'_>,
+    update: bool,
 ) -> Result<(Batch, Vec<Report>)> {
     let batch = Batch::new(dst, editable)?;
     disjoint(&batch.state, manifest)?;
@@ -316,7 +319,11 @@ pub(super) fn seed(
     for rel in &batch.paths {
         disjoint(manifest, &dst.join(rel))?;
         let entry = batch.inspect(rel, src, None, Some(links))?;
-        if entry.base.is_none() && matches!(entry.action, Action::Install | Action::Record) {
+        if update {
+            ensure!(entry.source.is_some(), "missing editable source: {rel:?}");
+            info!(?rel, action=?entry.action, "Reconciling editable file");
+            reports.push(entry);
+        } else if entry.base.is_none() && matches!(entry.action, Action::Install | Action::Record) {
             info!(?rel, action=?entry.action, "Seeding editable file");
             reports.push(entry);
         } else if entry.action == Action::Conflict && entry.base.is_none() {
@@ -376,7 +383,7 @@ impl Dotr {
         let mut reports = Vec::new();
         let mut conflicts = false;
         let selected = match mode {
-            SyncMode::Adopt(path) | SyncMode::Restore(path) => {
+            SyncMode::Adopt(path) | SyncMode::Restore(path) | SyncMode::Show(path) => {
                 let Some(rel) = batch.paths.get(path) else {
                     anyhow::bail!("not editable: {path:?}")
                 };
@@ -402,12 +409,15 @@ impl Dotr {
                     ensure!(entry.source.is_some(), "restore requires a source: {rel:?}");
                     entry.action = Action::Restore;
                 }
+                SyncMode::Show(_) => {
+                    ensure!(entry.home.is_some(), "missing installed file: {rel:?}");
+                }
                 _ => conflicts |= matches!(entry.action, Action::Conflict | Action::SourceMissing),
             }
             report(&entry)?;
             reports.push(entry);
         }
-        if matches!(mode, SyncMode::Status | SyncMode::Diff) {
+        if matches!(mode, SyncMode::Status | SyncMode::Diff | SyncMode::Show(_)) {
             return Ok(());
         }
         if !self.dry_run {
