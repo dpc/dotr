@@ -1,6 +1,6 @@
 # Repository instructions
 
-`dotr` is a small Unix-only Rust dotfile manager. It exposes the link/unlink
+`dotr` is a small Unix-only Rust dotfile manager. It exposes the installation and comparison
 logic as the `dotr` library and provides a thin CLI in `src/main.rs`.
 
 ## Development

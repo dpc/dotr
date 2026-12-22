@@ -132,49 +132,6 @@ fn assert_missing(path: impl AsRef<Path>) {
     assert!(fs::symlink_metadata(path).is_err());
 }
 
-/// A source entry called `collision` and a real, non-empty directory at the
-/// matching destination path.
-fn real_directory_collision(build_source: impl FnOnce(&Path)) -> Sandbox {
-    let sandbox = Sandbox::new();
-    let collision = sandbox.dst.join("collision");
-    fs::create_dir(&collision).unwrap();
-    write(collision.join("valuable"), "keep");
-    build_source(&sandbox.src);
-    sandbox
-}
-
-/// Asserts that a forced operation refused a real directory, naming the path it
-/// refused, and left the directory's contents alone.
-fn assert_real_directory_refused(output: &Output, refused: &Path) {
-    assert_runtime_error(output);
-    let logged = stderr(output);
-    let shown = refused.display().to_string();
-    assert!(
-        logged.contains("as it's a real directory"),
-        "expected a real-directory refusal, got:\n{logged}"
-    );
-    assert!(
-        logged.contains(&shown),
-        "expected the refusal to name {shown}, got:\n{logged}"
-    );
-    assert_eq!(
-        fs::read_to_string(refused.join("valuable")).unwrap(),
-        "keep",
-        "contents of {shown} did not survive"
-    );
-}
-
-fn configured_directory_conflicts() -> Sandbox {
-    let sandbox = Sandbox::new();
-    for name in ["wrong-link", "regular"] {
-        fs::create_dir_all(sandbox.src.join(name)).unwrap();
-        write(sandbox.src.join(name).join(".dotr"), "traverse = \"link\"");
-    }
-    symlink(OsStr::new("elsewhere"), sandbox.dst.join("wrong-link")).unwrap();
-    write(sandbox.dst.join("regular"), "valuable");
-    sandbox
-}
-
 #[test]
 fn help_describes_the_command_line_interface() {
     let sandbox = Sandbox::new();
@@ -183,8 +140,8 @@ fn help_describes_the_command_line_interface() {
     assert_success(&output);
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("Usage: dotr [OPTIONS] --dst-dir <DST_DIR> <COMMAND>"));
-    assert!(stdout.contains("link"));
-    assert!(stdout.contains("unlink"));
+    assert!(stdout.contains("install"));
+    assert!(stdout.contains("uninstall"));
     assert!(stdout.contains("--dry-run"));
     assert!(stdout.contains("--force"));
     assert!(
@@ -192,7 +149,7 @@ fn help_describes_the_command_line_interface() {
         "--dst-dir has no description:\n{stdout}"
     );
     assert!(
-        stdout.contains("Create symlinks in the destination"),
+        stdout.contains("Install writable copies"),
         "link has no description:\n{stdout}"
     );
     assert!(output.stderr.is_empty());
@@ -211,7 +168,7 @@ fn version_reports_the_package_version() {
 #[test]
 fn missing_required_destination_is_a_clap_error() {
     let sandbox = Sandbox::new();
-    let output = sandbox.command().arg("link").output().unwrap();
+    let output = sandbox.command().arg("install").output().unwrap();
 
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("--dst-dir <DST_DIR>"));
@@ -225,12 +182,12 @@ fn unknown_subcommand_is_a_clap_error() {
         .command()
         .arg("--dst-dir")
         .arg(&sandbox.dst)
-        .arg("install")
+        .arg("link")
         .output()
         .unwrap();
 
     assert_eq!(output.status.code(), Some(2));
-    assert!(stderr(&output).contains("unrecognized subcommand 'install'"));
+    assert!(stderr(&output).contains("unrecognized subcommand 'link'"));
 }
 
 #[test]
@@ -238,7 +195,7 @@ fn options_after_the_subcommand_are_rejected() {
     let sandbox = Sandbox::new();
     let output = sandbox
         .command()
-        .arg("link")
+        .arg("install")
         .arg("--dst-dir")
         .arg(&sandbox.dst)
         .output()
@@ -256,68 +213,44 @@ fn default_source_is_the_current_directory() {
         .command()
         .arg("--dst-dir")
         .arg(&sandbox.dst)
-        .arg("link")
+        .arg("install")
         .output()
         .unwrap();
 
     assert_success(&output);
-    assert_symlink(sandbox.dst.join("from-cwd"), sandbox.src.join("from-cwd"));
+    assert_eq!(fs::read(sandbox.dst.join("from-cwd")).unwrap(), b"content");
 }
 
 #[test]
-fn link_creates_file_links_and_nested_destination_directories() {
-    let sandbox = Sandbox::new();
-    fs::create_dir_all(sandbox.src.join("nested/deep")).unwrap();
-    write(sandbox.src.join("top"), "top");
-    write(sandbox.src.join("nested/deep/file"), "deep");
-
-    let output = sandbox.run("link", &[]);
-
-    assert_success(&output);
-    assert_symlink(sandbox.dst.join("top"), sandbox.src.join("top"));
-    assert!(sandbox.dst.join("nested/deep").is_dir());
-    assert!(
-        !fs::symlink_metadata(sandbox.dst.join("nested/deep"))
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
-    assert_symlink(
-        sandbox.dst.join("nested/deep/file"),
-        sandbox.src.join("nested/deep/file"),
-    );
-}
-
-#[test]
-fn link_preserves_absolute_source_symlink_target() {
+fn install_preserves_absolute_source_symlink_target() {
     let sandbox = Sandbox::new();
     write(sandbox.src.join("target"), "target");
-    symlink(sandbox.src.join("target"), sandbox.src.join("link")).unwrap();
+    symlink(sandbox.src.join("target"), sandbox.src.join("install")).unwrap();
 
-    let output = sandbox.run("link", &[]);
+    let output = sandbox.run("install", &[]);
 
     assert_success(&output);
-    assert_symlink(sandbox.dst.join("link"), sandbox.src.join("target"));
+    assert_symlink(sandbox.dst.join("install"), sandbox.src.join("target"));
 }
 
 #[test]
-fn link_preserves_relative_source_symlink_target() {
+fn install_preserves_relative_source_symlink_target() {
     let sandbox = Sandbox::new();
     write(sandbox.src.join("target"), "target");
-    symlink(OsStr::new("target"), sandbox.src.join("link")).unwrap();
+    symlink(OsStr::new("target"), sandbox.src.join("install")).unwrap();
 
-    let output = sandbox.run("link", &[]);
+    let output = sandbox.run("install", &[]);
 
     assert_success(&output);
-    assert_symlink(sandbox.dst.join("link"), Path::new("target"));
+    assert_symlink(sandbox.dst.join("install"), Path::new("target"));
 }
 
 #[test]
-fn link_duplicates_dangling_source_symlink() {
+fn install_duplicates_dangling_source_symlink() {
     let sandbox = Sandbox::new();
     symlink(OsStr::new("missing-target"), sandbox.src.join("dangling")).unwrap();
 
-    let output = sandbox.run("link", &[]);
+    let output = sandbox.run("install", &[]);
 
     assert_success(&output);
     assert_symlink(sandbox.dst.join("dangling"), Path::new("missing-target"));
@@ -325,22 +258,22 @@ fn link_duplicates_dangling_source_symlink() {
 }
 
 #[test]
-fn link_supports_non_utf8_file_names() {
+fn install_supports_non_utf8_file_names() {
     let sandbox = Sandbox::new();
     let name = OsString::from_vec(b"non-utf8-\xff".to_vec());
     write(sandbox.src.join(&name), "content");
 
-    let output = sandbox.run("link", &[]);
+    let output = sandbox.run("install", &[]);
 
     assert_success(&output);
-    assert_symlink(sandbox.dst.join(&name), sandbox.src.join(&name));
+    assert_eq!(fs::read(sandbox.dst.join(&name)).unwrap(), b"content");
 }
 
 #[test]
 fn empty_source_is_a_successful_no_op() {
     let sandbox = Sandbox::new();
 
-    let output = sandbox.run("link", &[]);
+    let output = sandbox.run("install", &[]);
 
     assert_success(&output);
     assert_eq!(fs::read_dir(&sandbox.dst).unwrap().count(), 0);
@@ -355,15 +288,12 @@ fn git_directories_are_skipped_at_every_depth() {
     write(sandbox.src.join("nested/.git/config"), "nested");
     write(sandbox.src.join("nested/kept"), "kept");
 
-    let output = sandbox.run("link", &[]);
+    let output = sandbox.run("install", &[]);
 
     assert_success(&output);
     assert_missing(sandbox.dst.join(".git"));
     assert_missing(sandbox.dst.join("nested/.git"));
-    assert_symlink(
-        sandbox.dst.join("nested/kept"),
-        sandbox.src.join("nested/kept"),
-    );
+    assert_eq!(fs::read(sandbox.dst.join("nested/kept")).unwrap(), b"kept");
 }
 
 #[test]
@@ -374,76 +304,14 @@ fn dotr_control_files_are_never_linked() {
     write(sandbox.src.join("nested/.dotr"), "");
     write(sandbox.src.join("nested/file"), "content");
 
-    let output = sandbox.run("link", &[]);
+    let output = sandbox.run("install", &[]);
 
     assert_success(&output);
     assert_missing(sandbox.dst.join(".dotr"));
     assert_missing(sandbox.dst.join("nested/.dotr"));
-    assert_symlink(
-        sandbox.dst.join("nested/file"),
-        sandbox.src.join("nested/file"),
-    );
-}
-
-#[test]
-fn malformed_dotr_config_warns_and_falls_back_to_default_traversal() {
-    let sandbox = Sandbox::new();
-    fs::create_dir_all(sandbox.src.join("configured")).unwrap();
-    write(sandbox.src.join("configured/.dotr"), "not valid = [");
-    write(sandbox.src.join("configured/file"), "content");
-
-    let output = sandbox.run("link", &[]);
-
-    assert_success(&output);
-    assert!(
-        stderr(&output).contains("Cannot parse directory configuration"),
-        "{}",
-        stderr(&output)
-    );
-    assert!(sandbox.dst.join("configured").is_dir());
-    assert_symlink(
-        sandbox.dst.join("configured/file"),
-        sandbox.src.join("configured/file"),
-    );
-}
-
-#[test]
-fn unrecognized_traverse_value_warns_and_falls_back_to_default_traversal() {
-    let sandbox = Sandbox::new();
-    fs::create_dir_all(sandbox.src.join("configured")).unwrap();
-    // Traversal values are lower-case, so this is a mistake, not a synonym.
-    write(sandbox.src.join("configured/.dotr"), "traverse = \"Link\"");
-    write(sandbox.src.join("configured/file"), "content");
-
-    let output = sandbox.run("link", &[]);
-
-    assert_success(&output);
-    assert!(
-        stderr(&output).contains("Cannot parse directory configuration"),
-        "{}",
-        stderr(&output)
-    );
-    assert!(sandbox.dst.join("configured").is_dir());
-    assert_symlink(
-        sandbox.dst.join("configured/file"),
-        sandbox.src.join("configured/file"),
-    );
-}
-
-#[test]
-fn directories_without_a_dotr_file_are_never_reported() {
-    let sandbox = Sandbox::new();
-    fs::create_dir_all(sandbox.src.join("plain/nested")).unwrap();
-    write(sandbox.src.join("plain/file"), "content");
-    write(sandbox.src.join("plain/nested/file"), "content");
-
-    let output = sandbox.run("link", &["-vv"]);
-
-    assert_success(&output);
-    assert!(
-        !stderr(&output).contains("WARN"),
-        "an unconfigured tree must stay quiet, got:\n{}",
-        stderr(&output)
+    assert_eq!(
+        fs::read(sandbox.dst.join("nested/file")).unwrap(),
+        b"content"
     );
 }
 
@@ -454,227 +322,12 @@ fn traverse_link_config_links_a_whole_directory() {
     write(sandbox.src.join("configured/.dotr"), "traverse = \"link\"");
     write(sandbox.src.join("configured/nested/file"), "content");
 
-    let output = sandbox.run("link", &[]);
+    let output = sandbox.run("install", &[]);
 
     assert_success(&output);
     assert_symlink(
         sandbox.dst.join("configured"),
         sandbox.src.join("configured"),
-    );
-}
-
-#[test]
-fn traverse_link_directories_are_skipped_rather_than_walked() {
-    let sandbox = Sandbox::new();
-    fs::create_dir_all(sandbox.src.join("configured/nested/deep")).unwrap();
-    write(sandbox.src.join("configured/.dotr"), "traverse = \"link\"");
-    write(sandbox.src.join("configured/file"), "content");
-    write(sandbox.src.join("configured/nested/deep/file"), "content");
-
-    let link = sandbox.run("link", &["-vv"]);
-    assert_success(&link);
-    assert_symlink(
-        sandbox.dst.join("configured"),
-        sandbox.src.join("configured"),
-    );
-    assert_no_descent_into_configured_directory(&link);
-
-    let unlink = sandbox.run("unlink", &["-vv"]);
-    assert_success(&unlink);
-    assert_missing(sandbox.dst.join("configured"));
-    assert_no_descent_into_configured_directory(&unlink);
-}
-
-/// Asserts that an operation replaced a `traverse = "link"` directory with one
-/// symlink instead of walking into it.
-///
-/// The destination looks the same either way. Descending resolves each child
-/// through the new directory symlink onto entries that already exist, so nothing
-/// extra is created; on link the children are reported as conflicts, and on
-/// unlink they find nothing to remove. The log is the only place the two differ.
-fn assert_no_descent_into_configured_directory(output: &Output) {
-    let logged = stderr(output);
-    assert!(
-        !logged.contains("Walking path"),
-        "walked into a traverse=link directory instead of skipping it:\n{logged}"
-    );
-    assert!(
-        !logged.contains("WARN"),
-        "unexpected warnings while linking a configured directory:\n{logged}"
-    );
-}
-
-#[test]
-fn root_traverse_link_config_is_ignored() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join(".dotr"), "traverse = \"link\"");
-    write(sandbox.src.join("file"), "content");
-
-    let output = sandbox.run("link", &[]);
-
-    assert_success(&output);
-    assert_symlink(sandbox.dst.join("file"), sandbox.src.join("file"));
-    assert_missing(sandbox.dst.join(".dotr"));
-}
-
-#[test]
-fn existing_regular_file_is_preserved_without_force() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("file"), "source");
-    write(sandbox.dst.join("file"), "destination");
-
-    let output = sandbox.run("link", &["-v"]);
-
-    assert_success(&output);
-    assert_eq!(
-        fs::read_to_string(sandbox.dst.join("file")).unwrap(),
-        "destination"
-    );
-    assert!(
-        stderr(&output).contains("Destination already exists and is not a symlink"),
-        "{}",
-        stderr(&output)
-    );
-}
-
-#[test]
-fn existing_wrong_symlink_is_preserved_without_force() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("file"), "source");
-    write(sandbox.dst.join("other"), "other");
-    symlink(sandbox.dst.join("other"), sandbox.dst.join("file")).unwrap();
-
-    let output = sandbox.run("link", &["-v"]);
-
-    assert_success(&output);
-    assert_symlink(sandbox.dst.join("file"), sandbox.dst.join("other"));
-    assert!(stderr(&output).contains("points elsewhere"));
-}
-
-#[test]
-fn existing_dangling_destination_symlink_is_preserved_without_force() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("file"), "source");
-    symlink(OsStr::new("missing"), sandbox.dst.join("file")).unwrap();
-
-    let output = sandbox.run("link", &[]);
-
-    assert_success(&output);
-    assert_symlink(sandbox.dst.join("file"), Path::new("missing"));
-}
-
-#[test]
-fn relinking_an_existing_correct_link_is_idempotent() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("file"), "source");
-
-    assert_success(&sandbox.run("link", &[]));
-    let output = sandbox.run("link", &[]);
-
-    assert_success(&output);
-    assert_symlink(sandbox.dst.join("file"), sandbox.src.join("file"));
-}
-
-#[test]
-fn force_replaces_regular_files_and_wrong_symlinks() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("file"), "source");
-    write(sandbox.src.join("link"), "source");
-    write(sandbox.dst.join("file"), "destination");
-    symlink(OsStr::new("missing"), sandbox.dst.join("link")).unwrap();
-
-    let output = sandbox.run("link", &["--force"]);
-
-    assert_success(&output);
-    assert_symlink(sandbox.dst.join("file"), sandbox.src.join("file"));
-    assert_symlink(sandbox.dst.join("link"), sandbox.src.join("link"));
-}
-
-#[test]
-fn force_refuses_to_replace_a_real_directory_with_a_file_link() {
-    let sandbox = real_directory_collision(|src| write(src.join("collision"), "source"));
-
-    let output = sandbox.run("link", &["--force"]);
-
-    assert_real_directory_refused(&output, &sandbox.dst.join("collision"));
-}
-
-#[test]
-fn force_refuses_to_replace_a_real_directory_with_a_symlink_link() {
-    let sandbox = real_directory_collision(|src| {
-        symlink(OsStr::new("../elsewhere"), src.join("collision")).unwrap();
-    });
-
-    let output = sandbox.run("link", &["--force"]);
-
-    assert_real_directory_refused(&output, &sandbox.dst.join("collision"));
-}
-
-#[test]
-fn force_dry_run_refuses_to_replace_a_real_directory() {
-    let sandbox = real_directory_collision(|src| write(src.join("collision"), "source"));
-
-    let output = sandbox.run("link", &["--force", "--dry-run"]);
-
-    assert_real_directory_refused(&output, &sandbox.dst.join("collision"));
-}
-
-#[test]
-fn force_refuses_to_replace_a_real_directory_with_a_configured_directory_link() {
-    let sandbox = Sandbox::new();
-    fs::create_dir(sandbox.src.join("configured")).unwrap();
-    write(sandbox.src.join("configured/.dotr"), "traverse = \"link\"");
-    fs::create_dir(sandbox.dst.join("configured")).unwrap();
-    write(sandbox.dst.join("configured/valuable"), "keep");
-
-    let output = sandbox.run("link", &["--force"]);
-
-    assert_error(&output, "Can't safely remove");
-    assert_eq!(
-        fs::read_to_string(sandbox.dst.join("configured/valuable")).unwrap(),
-        "keep"
-    );
-}
-
-#[test]
-fn configured_directory_conflicts_are_preserved_without_force() {
-    let sandbox = configured_directory_conflicts();
-
-    let output = sandbox.run("link", &[]);
-
-    assert_success(&output);
-    assert_symlink(sandbox.dst.join("wrong-link"), Path::new("elsewhere"));
-    assert_eq!(
-        fs::read_to_string(sandbox.dst.join("regular")).unwrap(),
-        "valuable"
-    );
-}
-
-#[test]
-fn force_replaces_configured_directory_conflicts() {
-    let sandbox = configured_directory_conflicts();
-
-    let output = sandbox.run("link", &["--force"]);
-
-    assert_success(&output);
-    assert_symlink(
-        sandbox.dst.join("wrong-link"),
-        sandbox.src.join("wrong-link"),
-    );
-    assert_symlink(sandbox.dst.join("regular"), sandbox.src.join("regular"));
-}
-
-#[test]
-fn force_dry_run_preserves_configured_directory_conflicts() {
-    let sandbox = configured_directory_conflicts();
-
-    let output = sandbox.run("link", &["--force", "--dry-run"]);
-
-    assert_success(&output);
-    assert_symlink(sandbox.dst.join("wrong-link"), Path::new("elsewhere"));
-    assert_eq!(
-        fs::read_to_string(sandbox.dst.join("regular")).unwrap(),
-        "valuable"
     );
 }
 
@@ -684,7 +337,7 @@ fn dry_run_creates_no_links_or_parent_directories() {
     fs::create_dir_all(sandbox.src.join("nested/deep")).unwrap();
     write(sandbox.src.join("nested/deep/file"), "content");
 
-    let output = sandbox.run("link", &["--dry-run"]);
+    let output = sandbox.run("install", &["--dry-run"]);
 
     assert_success(&output);
     assert_missing(sandbox.dst.join("nested"));
@@ -696,7 +349,7 @@ fn force_dry_run_preserves_existing_destination() {
     write(sandbox.src.join("file"), "source");
     write(sandbox.dst.join("file"), "destination");
 
-    let output = sandbox.run("link", &["--force", "--dry-run"]);
+    let output = sandbox.run("install", &["--force", "--dry-run"]);
 
     assert_success(&output);
     assert_eq!(
@@ -706,379 +359,31 @@ fn force_dry_run_preserves_existing_destination() {
 }
 
 #[test]
-fn link_rejects_a_missing_destination_base() {
-    let sandbox = Sandbox::new();
-    fs::remove_dir(&sandbox.dst).unwrap();
-
-    let output = sandbox.run("link", &[]);
-
-    assert_error(&output, "Destination doesn't exist");
-}
-
-#[test]
-fn link_rejects_a_destination_base_that_is_a_file() {
-    let sandbox = Sandbox::new();
-    fs::remove_dir(&sandbox.dst).unwrap();
-    write(&sandbox.dst, "not a directory");
-
-    let output = sandbox.run("link", &[]);
-
-    assert_error(&output, "Destination is not a directory");
-}
-
-#[test]
-fn link_reports_a_missing_source() {
-    let sandbox = Sandbox::new();
-    let missing = sandbox.src.join("missing");
-
-    let output = sandbox.run_with_paths("link", &[], &missing, &sandbox.dst);
-
-    assert_error(&output, "link failed");
-    assert_error(&output, "No such file or directory");
-}
-
-#[test]
-fn destination_base_symlink_is_followed() {
-    let sandbox = Sandbox::new();
-    let actual = sandbox.home.join("actual-destination");
-    fs::create_dir(&actual).unwrap();
-    fs::remove_dir(&sandbox.dst).unwrap();
-    symlink(&actual, &sandbox.dst).unwrap();
-    write(sandbox.src.join("file"), "content");
-
-    let output = sandbox.run("link", &[]);
-
-    assert_success(&output);
-    assert_symlink(actual.join("file"), sandbox.src.join("file"));
-}
-
-#[test]
-fn identical_source_and_destination_preserves_file_without_force() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("file"), "valuable");
-
-    let output = sandbox.run_with_paths("link", &["-v"], &sandbox.src, &sandbox.src);
-
-    assert_success(&output);
-    assert_eq!(
-        fs::read_to_string(sandbox.src.join("file")).unwrap(),
-        "valuable"
-    );
-    assert!(stderr(&output).contains("Destination already exists and is not a symlink"));
-}
-
-#[test]
-fn force_link_with_identical_bases_replaces_source_with_self_symlink() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("file"), "valuable");
-
-    let output = sandbox.run_with_paths("link", &["--force"], &sandbox.src, &sandbox.src);
-
-    assert_success(&output);
-    assert_symlink(sandbox.src.join("file"), sandbox.src.join("file"));
-    assert!(!sandbox.src.join("file").exists());
-}
-
-#[test]
-fn force_unlink_with_identical_bases_deletes_source_file() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("file"), "valuable");
-
-    let output = sandbox.run_with_paths("unlink", &["--force"], &sandbox.src, &sandbox.src);
-
-    assert_success(&output);
-    assert_missing(sandbox.src.join("file"));
-}
-
-#[test]
-fn source_nested_inside_destination_links_to_destination_sibling() {
-    let sandbox = Sandbox::new();
-    let nested_source = sandbox.dst.join("source");
-    fs::create_dir(&nested_source).unwrap();
-    write(nested_source.join("file"), "valuable");
-
-    let output = sandbox.run_with_paths("link", &[], &nested_source, &sandbox.dst);
-
-    assert_success(&output);
-    assert_eq!(
-        fs::read_to_string(nested_source.join("file")).unwrap(),
-        "valuable"
-    );
-    assert_symlink(sandbox.dst.join("file"), nested_source.join("file"));
-}
-
-#[test]
-fn intermediate_destination_symlink_redirects_link_outside_destination() {
-    let sandbox = Sandbox::new();
-    let external = sandbox.home.join("external");
-    fs::create_dir(&external).unwrap();
-    fs::create_dir(sandbox.src.join("nested")).unwrap();
-    write(sandbox.src.join("nested/file"), "source");
-    symlink(&external, sandbox.dst.join("nested")).unwrap();
-
-    let output = sandbox.run("link", &[]);
-
-    assert_success(&output);
-    assert_symlink(external.join("file"), sandbox.src.join("nested/file"));
-}
-
-#[test]
-fn intermediate_destination_symlink_redirects_unlink_outside_destination() {
-    let sandbox = Sandbox::new();
-    let external = sandbox.home.join("external");
-    fs::create_dir(&external).unwrap();
-    fs::create_dir(sandbox.src.join("nested")).unwrap();
-    write(sandbox.src.join("nested/file"), "source");
-    symlink(&external, sandbox.dst.join("nested")).unwrap();
-    symlink(sandbox.src.join("nested/file"), external.join("file")).unwrap();
-
-    let output = sandbox.run("unlink", &[]);
-
-    assert_success(&output);
-    assert_missing(external.join("file"));
-}
-
-#[test]
-fn intermediate_destination_symlink_redirects_force_unlink_of_regular_file() {
-    let sandbox = Sandbox::new();
-    let external = sandbox.home.join("external");
-    fs::create_dir(&external).unwrap();
-    fs::create_dir(sandbox.src.join("nested")).unwrap();
-    write(sandbox.src.join("nested/file"), "source");
-    symlink(&external, sandbox.dst.join("nested")).unwrap();
-    write(external.join("file"), "valuable");
-
-    let output = sandbox.run("unlink", &["--force"]);
-
-    assert_success(&output);
-    assert_missing(external.join("file"));
-}
-
-#[test]
-fn unlink_removes_links_but_leaves_created_parent_directories() {
-    let sandbox = Sandbox::new();
-    fs::create_dir_all(sandbox.src.join("nested")).unwrap();
-    write(sandbox.src.join("top"), "top");
-    write(sandbox.src.join("nested/file"), "nested");
-    assert_success(&sandbox.run("link", &[]));
-
-    let output = sandbox.run("unlink", &[]);
-
-    assert_success(&output);
-    assert_missing(sandbox.dst.join("top"));
-    assert_missing(sandbox.dst.join("nested/file"));
-    assert!(sandbox.dst.join("nested").is_dir());
-}
-
-#[test]
-fn unlink_removes_duplicated_source_symlink() {
+fn uninstall_removes_duplicated_source_symlink() {
     let sandbox = Sandbox::new();
     write(sandbox.src.join("target"), "target");
-    symlink(OsStr::new("target"), sandbox.src.join("link")).unwrap();
-    assert_success(&sandbox.run("link", &[]));
+    symlink(OsStr::new("target"), sandbox.src.join("install")).unwrap();
+    assert_success(&sandbox.run("install", &[]));
 
-    let output = sandbox.run("unlink", &[]);
+    let output = sandbox.run("uninstall", &[]);
 
     assert_success(&output);
     assert_missing(sandbox.dst.join("target"));
-    assert_missing(sandbox.dst.join("link"));
+    assert_missing(sandbox.dst.join("install"));
 }
 
 #[test]
-fn unlink_configured_directory_link_round_trips() {
+fn uninstall_configured_directory_link_round_trips() {
     let sandbox = Sandbox::new();
     fs::create_dir(sandbox.src.join("configured")).unwrap();
     write(sandbox.src.join("configured/.dotr"), "traverse = \"link\"");
     write(sandbox.src.join("configured/file"), "content");
-    assert_success(&sandbox.run("link", &[]));
+    assert_success(&sandbox.run("install", &[]));
 
-    let output = sandbox.run("unlink", &[]);
+    let output = sandbox.run("uninstall", &[]);
 
     assert_success(&output);
     assert_missing(sandbox.dst.join("configured"));
-}
-
-#[test]
-fn unlink_source_symlink_conflict_requires_force() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("target"), "target");
-    symlink(OsStr::new("target"), sandbox.src.join("link")).unwrap();
-    symlink(OsStr::new("elsewhere"), sandbox.dst.join("link")).unwrap();
-
-    assert_success(&sandbox.run("unlink", &[]));
-    assert_symlink(sandbox.dst.join("link"), Path::new("elsewhere"));
-
-    assert_success(&sandbox.run("unlink", &["--force"]));
-    assert_missing(sandbox.dst.join("link"));
-}
-
-#[test]
-fn unlink_preserves_regular_destination_without_force() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("file"), "source");
-    write(sandbox.dst.join("file"), "valuable");
-
-    let output = sandbox.run("unlink", &["-v"]);
-
-    assert_success(&output);
-    assert_eq!(
-        fs::read_to_string(sandbox.dst.join("file")).unwrap(),
-        "valuable"
-    );
-    assert!(stderr(&output).contains("Destination already exists and is a file"));
-}
-
-#[test]
-fn unlink_preserves_wrong_symlink_without_force() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("file"), "source");
-    symlink(OsStr::new("elsewhere"), sandbox.dst.join("file")).unwrap();
-
-    let output = sandbox.run("unlink", &["-v"]);
-
-    assert_success(&output);
-    assert_symlink(sandbox.dst.join("file"), Path::new("elsewhere"));
-    assert!(stderr(&output).contains("symlink pointing to something else"));
-}
-
-#[test]
-fn force_unlink_removes_regular_files_and_wrong_symlinks() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("file"), "source");
-    write(sandbox.src.join("link"), "source");
-    write(sandbox.dst.join("file"), "destination");
-    symlink(OsStr::new("elsewhere"), sandbox.dst.join("link")).unwrap();
-
-    let output = sandbox.run("unlink", &["--force"]);
-
-    assert_success(&output);
-    assert_missing(sandbox.dst.join("file"));
-    assert_missing(sandbox.dst.join("link"));
-}
-
-#[test]
-fn force_unlink_refuses_to_remove_a_real_directory_for_a_file() {
-    let sandbox = real_directory_collision(|src| write(src.join("collision"), "source"));
-
-    let output = sandbox.run("unlink", &["--force"]);
-
-    assert_real_directory_refused(&output, &sandbox.dst.join("collision"));
-}
-
-#[test]
-fn force_unlink_refuses_to_remove_a_real_directory_for_a_symlink() {
-    let sandbox = real_directory_collision(|src| {
-        symlink(OsStr::new("../elsewhere"), src.join("collision")).unwrap();
-    });
-
-    let output = sandbox.run("unlink", &["--force"]);
-
-    assert_real_directory_refused(&output, &sandbox.dst.join("collision"));
-}
-
-#[test]
-fn force_unlink_dry_run_refuses_to_remove_a_real_directory() {
-    let sandbox = real_directory_collision(|src| write(src.join("collision"), "source"));
-
-    let output = sandbox.run("unlink", &["--force", "--dry-run"]);
-
-    assert_real_directory_refused(&output, &sandbox.dst.join("collision"));
-}
-
-#[test]
-fn force_unlink_preserves_real_directory_for_configured_directory() {
-    let sandbox = Sandbox::new();
-    fs::create_dir(sandbox.src.join("configured")).unwrap();
-    write(sandbox.src.join("configured/.dotr"), "traverse = \"link\"");
-    fs::create_dir(sandbox.dst.join("configured")).unwrap();
-    write(sandbox.dst.join("configured/valuable"), "keep");
-
-    let output = sandbox.run("unlink", &["--force", "-v"]);
-
-    assert_success(&output);
-    assert_eq!(
-        fs::read_to_string(sandbox.dst.join("configured/valuable")).unwrap(),
-        "keep"
-    );
-    assert!(stderr(&output).contains("refusing to remove"));
-}
-
-#[test]
-fn unlink_configured_directory_conflicts_preserve_force_safety_rules() {
-    let sandbox = configured_directory_conflicts();
-
-    assert_success(&sandbox.run("unlink", &["--force", "--dry-run"]));
-    assert_symlink(sandbox.dst.join("wrong-link"), Path::new("elsewhere"));
-    assert_eq!(
-        fs::read_to_string(sandbox.dst.join("regular")).unwrap(),
-        "valuable"
-    );
-
-    assert_success(&sandbox.run("unlink", &[]));
-    assert_symlink(sandbox.dst.join("wrong-link"), Path::new("elsewhere"));
-    assert_eq!(
-        fs::read_to_string(sandbox.dst.join("regular")).unwrap(),
-        "valuable"
-    );
-
-    assert_success(&sandbox.run("unlink", &["--force"]));
-    assert_missing(sandbox.dst.join("wrong-link"));
-    assert_eq!(
-        fs::read_to_string(sandbox.dst.join("regular")).unwrap(),
-        "valuable"
-    );
-}
-
-#[test]
-fn unlink_dry_run_preserves_correct_link() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("file"), "source");
-    assert_success(&sandbox.run("link", &[]));
-
-    let output = sandbox.run("unlink", &["--dry-run"]);
-
-    assert_success(&output);
-    assert_symlink(sandbox.dst.join("file"), sandbox.src.join("file"));
-}
-
-#[test]
-fn force_unlink_dry_run_preserves_wrong_destination() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("file"), "source");
-    write(sandbox.dst.join("file"), "destination");
-
-    let output = sandbox.run("unlink", &["--force", "--dry-run"]);
-
-    assert_success(&output);
-    assert_eq!(
-        fs::read_to_string(sandbox.dst.join("file")).unwrap(),
-        "destination"
-    );
-}
-
-#[test]
-fn unlink_rejects_a_missing_destination_base() {
-    let sandbox = Sandbox::new();
-    fs::remove_dir(&sandbox.dst).unwrap();
-
-    let output = sandbox.run("unlink", &[]);
-
-    assert_error(&output, "unlink failed");
-    assert_error(&output, "Destination doesn't exist");
-}
-
-#[test]
-fn unlink_rejects_a_destination_base_that_is_a_file() {
-    let sandbox = Sandbox::new();
-    write(sandbox.src.join("file"), "source");
-    fs::remove_dir(&sandbox.dst).unwrap();
-    write(&sandbox.dst, "valuable");
-
-    let output = sandbox.run("unlink", &[]);
-
-    assert_error(&output, "unlink failed");
-    assert_error(&output, "Destination is not a directory");
-    assert_eq!(fs::read_to_string(&sandbox.dst).unwrap(), "valuable");
 }
 
 #[test]
@@ -1087,20 +392,20 @@ fn logs_default_to_info_on_stderr_and_verbosity_increases_detail() {
     write(sandbox.src.join("file"), "content");
     symlink(sandbox.src.join("file"), sandbox.dst.join("file")).unwrap();
 
-    let default = sandbox.run("link", &[]);
+    let default = sandbox.run("install", &[]);
     assert_success(&default);
     assert!(default.stdout.is_empty());
-    assert!(stderr(&default).contains("Starting link operation"));
-    assert!(!stderr(&default).contains("Destination already points"));
+    assert!(stderr(&default).contains("Inspecting installation"));
+    assert!(!stderr(&default).contains("Classified file"));
     assert!(!stderr(&default).contains("Walking path"));
 
-    let debug = sandbox.run("link", &["-v"]);
+    let debug = sandbox.run("install", &["-v"]);
     assert_success(&debug);
     assert!(debug.stdout.is_empty());
-    assert!(stderr(&debug).contains("Destination already points"));
+    assert!(stderr(&debug).contains("Classified file"));
     assert!(!stderr(&debug).contains("Walking path"));
 
-    let trace = sandbox.run("link", &["-vv"]);
+    let trace = sandbox.run("install", &["-vv"]);
     assert_success(&trace);
     assert!(trace.stdout.is_empty());
     assert!(stderr(&trace).contains("Walking path"));
@@ -1111,7 +416,7 @@ fn dotr_log_environment_controls_filtering() {
     let sandbox = Sandbox::new();
     write(sandbox.src.join("file"), "content");
     let quiet = sandbox
-        .operation_command("link", &["-vv"], &sandbox.src, &sandbox.dst)
+        .operation_command("install", &["-vv"], &sandbox.src, &sandbox.dst)
         .env("DOTR_LOG", "error")
         .output()
         .unwrap();
@@ -1120,9 +425,9 @@ fn dotr_log_environment_controls_filtering() {
     assert!(quiet.stdout.is_empty());
     assert!(quiet.stderr.is_empty());
 
-    assert_success(&sandbox.run("unlink", &[]));
+    assert_success(&sandbox.run("uninstall", &[]));
     let trace = sandbox
-        .operation_command("link", &[], &sandbox.src, &sandbox.dst)
+        .operation_command("install", &[], &sandbox.src, &sandbox.dst)
         .env("DOTR_LOG", "trace")
         .output()
         .unwrap();
@@ -1137,14 +442,14 @@ fn empty_dotr_log_uses_the_default_filter() {
     let sandbox = Sandbox::new();
     write(sandbox.src.join("file"), "content");
     let output = sandbox
-        .operation_command("link", &[], &sandbox.src, &sandbox.dst)
+        .operation_command("install", &[], &sandbox.src, &sandbox.dst)
         .env("DOTR_LOG", "")
         .output()
         .unwrap();
 
     assert_success(&output);
     assert!(output.stdout.is_empty());
-    assert!(stderr(&output).contains("Starting link operation"));
+    assert!(stderr(&output).contains("Inspecting installation"));
 }
 
 #[test]
@@ -1152,7 +457,7 @@ fn invalid_dotr_log_reports_a_startup_error() {
     let sandbox = Sandbox::new();
     write(sandbox.src.join("file"), "content");
     let output = sandbox
-        .operation_command("link", &[], &sandbox.src, &sandbox.dst)
+        .operation_command("install", &[], &sandbox.src, &sandbox.dst)
         .env("DOTR_LOG", "[invalid")
         .output()
         .unwrap();
@@ -1166,25 +471,14 @@ fn rust_log_does_not_override_the_default_filter() {
     let sandbox = Sandbox::new();
     write(sandbox.src.join("file"), "content");
     let output = sandbox
-        .operation_command("link", &[], &sandbox.src, &sandbox.dst)
+        .operation_command("install", &[], &sandbox.src, &sandbox.dst)
         .env("RUST_LOG", "off")
         .output()
         .unwrap();
 
     assert_success(&output);
     assert!(output.stdout.is_empty());
-    assert!(stderr(&output).contains("Starting link operation"));
-}
-
-#[test]
-fn destination_lookup_preserves_symlink_loop_errors() {
-    let sandbox = Sandbox::new();
-    fs::remove_dir(&sandbox.dst).unwrap();
-    symlink(&sandbox.dst, &sandbox.dst).unwrap();
-    let error = sandbox.dst.metadata().unwrap_err();
-    for operation in ["link", "unlink"] {
-        assert_error(&sandbox.run(operation, &[]), &error.to_string());
-    }
+    assert!(stderr(&output).contains("Inspecting installation"));
 }
 
 #[test]
@@ -1605,4 +899,263 @@ fn host_override_masks_a_non_traversable_shared_path() {
     assert_success(&output);
     assert_eq!(fs::read(s.dst.join("dir/file")).unwrap(), b"host");
     assert_eq!(fs::read(s.dst.join("config")).unwrap(), b"fallback");
+}
+
+impl Sandbox {
+    fn standalone(&self, op: &str, args: &[&str]) -> Output {
+        self.operation_command(op, &[], &self.src, &self.dst)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    fn baseline(&self, rel: &str) -> PathBuf {
+        let mut states = self.home.join(".state/dotr").read_dir().unwrap();
+        let dir = states.next().unwrap().unwrap().path();
+        assert!(states.next().is_none());
+        dir.join("current").join(rel)
+    }
+}
+
+#[test]
+fn three_way_installation_compares_independent_files_and_resolves_one_path() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let s = Sandbox::new();
+    let src = s.src.join("config");
+    let dst = s.dst.join("config");
+    write(&src, "original\n");
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o500)).unwrap();
+    symlink(&src, &dst).unwrap();
+    assert_success(&s.run("install", &["--dry-run"]));
+    assert_symlink(&dst, &src);
+    assert_missing(s.home.join(".state"));
+    assert_success(&s.run("install", &[]));
+    let base = s.baseline("config");
+    assert!(dst.symlink_metadata().unwrap().is_file());
+    assert!(base.symlink_metadata().unwrap().is_file());
+    assert_eq!(dst.metadata().unwrap().mode() & 0o777, 0o700);
+    assert_ne!(dst.metadata().unwrap().ino(), src.metadata().unwrap().ino());
+    assert_ne!(
+        dst.metadata().unwrap().ino(),
+        base.metadata().unwrap().ino()
+    );
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).unwrap();
+    write(&src, "new\n");
+    assert_eq!(fs::read(&base).unwrap(), b"original\n");
+    assert_success(&s.run("install", &[]));
+    assert_eq!(fs::read(&dst).unwrap(), b"new\n");
+    write(&dst, "local\n");
+    assert_success(&s.run("install", &[]));
+    write(&src, "upstream\n");
+    assert_runtime_error(&s.run("install", &[]));
+    assert_eq!(fs::read(&base).unwrap(), b"new\n");
+    for (op, args, expected) in [
+        ("status", &[][..], "conflict: config"),
+        ("diff", &[][..], "-new\n+local"),
+        ("diff", &["--source"][..], "-new\n+upstream"),
+    ] {
+        let out = s.standalone(op, args);
+        assert_success(&out);
+        assert!(String::from_utf8(out.stdout).unwrap().contains(expected));
+    }
+    assert_success(&s.standalone("adopt", &["config"]));
+    assert_eq!(fs::read(&src).unwrap(), b"local\n");
+    assert_eq!(fs::read(&base).unwrap(), b"local\n");
+    fs::remove_file(&dst).unwrap();
+    assert_success(&s.run("install", &[]));
+    assert_missing(&dst);
+    let out = s.run("diff", &[]);
+    assert_success(&out);
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("+++ /dev/null")
+    );
+    assert_success(&s.standalone("restore", &["config"]));
+    assert_eq!(fs::read(&dst).unwrap(), b"local\n");
+    write(&dst, "saved\n");
+    fs::remove_file(&src).unwrap();
+    let out = s.run("diff", &[]);
+    assert_success(&out);
+    assert!(String::from_utf8(out.stdout).unwrap().contains("+saved"));
+}
+
+#[test]
+fn uninstall_and_force_keep_baselines_consistent() {
+    let s = Sandbox::new();
+    for name in ["clean", "edited"] {
+        write(s.src.join(name), "source");
+    }
+    assert_success(&s.run("install", &[]));
+    write(s.dst.join("edited"), "local");
+    assert_success(&s.run("uninstall", &["--dry-run"]));
+    assert!(s.baseline("clean").is_file());
+    assert_success(&s.run("uninstall", &[]));
+    assert_missing(s.dst.join("clean"));
+    assert_missing(s.baseline("clean"));
+    assert_eq!(fs::read(s.dst.join("edited")).unwrap(), b"local");
+    assert_eq!(fs::read(s.baseline("edited")).unwrap(), b"source");
+    assert_success(&s.run("install", &["--force"]));
+    assert_eq!(fs::read(s.dst.join("edited")).unwrap(), b"source");
+    write(s.dst.join("edited"), "again");
+    assert_success(&s.run("uninstall", &["--force"]));
+    assert_missing(s.baseline("edited"));
+    assert_missing(s.dst.join("edited"));
+}
+
+#[test]
+fn preflight_protects_directories_state_and_intermediate_links_even_with_force() {
+    let s = Sandbox::new();
+    fs::create_dir(s.src.join("dir")).unwrap();
+    write(s.src.join("dir/file"), "source");
+    write(s.home.join("file"), "valuable");
+    write(s.src.join("aaa"), "safe");
+    symlink(&s.home, s.dst.join("dir")).unwrap();
+    for operation in ["install", "uninstall"] {
+        assert_runtime_error(&s.run(operation, &["--force"]));
+    }
+    assert_missing(s.dst.join("aaa"));
+    assert_missing(s.home.join(".state"));
+    assert_eq!(fs::read(s.home.join("file")).unwrap(), b"valuable");
+    fs::remove_file(s.dst.join("dir")).unwrap();
+    fs::create_dir_all(s.dst.join("dir/file")).unwrap();
+    assert_runtime_error(&s.run("install", &["--force"]));
+    fs::remove_dir(s.dst.join("dir/file")).unwrap();
+    assert_runtime_error(&s.standalone(
+        "install",
+        &["--state-dir", s.dst.join("dir/file").to_str().unwrap()],
+    ));
+    assert_missing(s.dst.join("dir/file"));
+}
+
+#[test]
+fn untracked_collisions_and_dangling_links_need_resolution() {
+    let s = Sandbox::new();
+    write(s.src.join("zzz"), "independent");
+    write(s.src.join(".git"), "gitdir: elsewhere");
+    write(s.src.join("regular"), "new");
+    write(s.src.join("dangling"), "other");
+    write(s.dst.join("regular"), "old");
+    symlink("missing", s.dst.join("dangling")).unwrap();
+    assert_runtime_error(&s.run("install", &[]));
+    assert_eq!(fs::read(s.dst.join("zzz")).unwrap(), b"independent");
+    assert_missing(s.dst.join(".git"));
+    assert_eq!(fs::read(s.dst.join("regular")).unwrap(), b"old");
+    assert_symlink(s.dst.join("dangling"), "missing");
+    assert_success(&s.run("install", &["--force"]));
+    assert_eq!(fs::read(s.dst.join("dangling")).unwrap(), b"other");
+    assert_eq!(fs::read(s.baseline("regular")).unwrap(), b"new");
+}
+
+#[test]
+fn generation_selection_syncs_only_activated_copies() {
+    let s = Sandbox::new();
+    let generation = s.home.join("generation");
+    fs::create_dir_all(generation.join("bin")).unwrap();
+    write(generation.join("bin/program"), "policy");
+    write(generation.join("binary"), "old");
+    symlink("binary", generation.join("alias")).unwrap();
+    let state = s.home.join("state");
+    let alias = s.home.join("active");
+    symlink(&generation, &alias).unwrap();
+    let activate = || {
+        s.operation_command("reconcile", &[], &generation, &s.dst)
+            .arg("--manifest")
+            .arg(s.manifest())
+            .arg("--state-dir")
+            .arg(&state)
+            .args([
+                "--all-editable",
+                "--link-path",
+                "bin",
+                "--link-path",
+                "absent",
+            ])
+            .output()
+            .unwrap()
+    };
+    assert_success(&activate());
+    assert_symlink(s.dst.join("bin/program"), generation.join("bin/program"));
+    assert_symlink(s.dst.join("alias"), "binary");
+    write(generation.join("binary"), "rollback");
+    assert_success(&activate());
+    assert_eq!(fs::read(s.dst.join("binary")).unwrap(), b"old");
+    write(s.src.join("untracked"), "ignore");
+    write(s.src.join("binary"), "new");
+    let sync = |args: &[&str]| {
+        s.operation_command("sync", &[], &s.src, &s.dst)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--editable-from")
+            .arg(&alias)
+            .args(["--link-path", "bin"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert_success(&sync(&[]));
+    assert_missing(s.dst.join("untracked"));
+    assert_eq!(fs::read(s.dst.join("binary")).unwrap(), b"new");
+    assert_runtime_error(&sync(&["--restore", "untracked"]));
+    write(s.dst.join("binary"), "local");
+    assert_success(&sync(&["--adopt", "binary"]));
+    assert_eq!(fs::read(s.src.join("binary")).unwrap(), b"local");
+    fs::remove_file(generation.join("binary")).unwrap();
+    assert_success(&sync(&[]));
+    assert_success(&activate());
+    assert_eq!(fs::read(s.dst.join("binary")).unwrap(), b"local");
+}
+
+#[test]
+fn status_reports_link_collisions_without_blocking_source_diffs() {
+    let s = Sandbox::new();
+    write(s.src.join("legacy"), "expected");
+    write(s.src.join("wrong"), "other");
+    symlink(s.src.join("legacy"), s.dst.join("legacy")).unwrap();
+    symlink(s.src.join("./wrong"), s.dst.join("wrong")).unwrap();
+    let out = s.run("status", &[]);
+    assert_success(&out);
+    let status = String::from_utf8(out.stdout).unwrap();
+    assert!(status.contains("source changed: legacy"));
+    assert!(status.contains("conflict: wrong"));
+    assert_runtime_error(&s.run("install", &[]));
+    assert!(s.dst.join("wrong").is_symlink());
+    let out = s.standalone("diff", &["--source"]);
+    assert_success(&out);
+    assert!(String::from_utf8(out.stdout).unwrap().contains("+other"));
+}
+
+#[test]
+fn transfers_preserve_raw_filename_bytes() {
+    let s = Sandbox::new();
+    let name = OsString::from_vec(b"config-\xff".to_vec());
+    write(s.src.join(&name), "original");
+    assert_success(&s.run("install", &[]));
+    write(s.dst.join(&name), "local");
+    let transfer = |op| {
+        s.operation_command(op, &[], &s.src, &s.dst)
+            .arg(&name)
+            .output()
+            .unwrap()
+    };
+    assert_success(&transfer("adopt"));
+    assert_eq!(fs::read(s.src.join(&name)).unwrap(), b"local");
+    fs::remove_file(s.dst.join(&name)).unwrap();
+    assert_success(&transfer("restore"));
+    assert_eq!(fs::read(s.dst.join(&name)).unwrap(), b"local");
+}
+
+#[test]
+fn legacy_baselines_protect_local_deletions() {
+    let s = Sandbox::new();
+    write(s.src.join("old"), "original");
+    assert_success(&s.run("install", &[]));
+    let current = s.baseline("");
+    let legacy = current.with_file_name("base");
+    fs::rename(&current, &legacy).unwrap();
+    fs::remove_file(s.dst.join("old")).unwrap();
+    write(s.src.join("new"), "additional");
+    assert_success(&s.run("install", &[]));
+    assert_missing(s.dst.join("old"));
+    assert_missing(current);
+    assert_eq!(fs::read(legacy.join("new")).unwrap(), b"additional");
 }

@@ -52,7 +52,8 @@ pub fn write(
     Ok(())
 }
 
-fn diff(
+/// Show one side against the saved bytes.
+pub fn diff(
     out: &mut impl io::Write,
     path: &Path,
     base: Option<&[u8]>,
@@ -121,4 +122,19 @@ fn as_text(bytes: &[u8]) -> Option<&str> {
                 .any(|c| c.is_control() && !matches!(c, '\t' | '\n'))
         })
         .then_some(text)
+}
+
+/// Show changes to both sides, omitting unchanged files.
+pub fn status(out: &mut impl io::Write, item: &dotr::Comparison) -> io::Result<()> {
+    let installed = item.home != item.base;
+    let source = item.source != item.base;
+    let label = match (installed, source) {
+        _ if item.collision => "conflict",
+        (false, false) => return Ok(()),
+        (true, false) => "installed changed",
+        (false, true) => "source changed",
+        (true, true) if item.home == item.source => "both changed (identical)",
+        (true, true) => "conflict",
+    };
+    writeln!(out, "{label}: {}", display_path(&item.path))
 }

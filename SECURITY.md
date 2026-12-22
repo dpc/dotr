@@ -1,77 +1,45 @@
 # Reliability and security model
 
+`--force install` overwrites local edits. `--force uninstall` removes edited
+installed files and their baselines.
+
+Do not run dotr with elevated privileges or use paths writable by untrusted users.
+
 `dotr` is a convenience tool for dotfiles in directory trees controlled by one
 trusted user. It is not a security boundary. The trusted-path, quiescence,
 and privilege requirements apply to all operations.
 
-## Path assumptions
+## Installation
 
-- Source and destination bases must not overlap (see exception for `sync` below). Equal or nested bases can
-  replace or delete source data, especially with `--force`.
-- Source and destination trees must remain quiescent for the duration of an
-  operation. Filesystem checks and mutations are separate system calls, so
-  concurrent changes can alter outcomes.
-- `link` and `unlink` follow intermediate destination symlinks. Those symlinks
-  can redirect operations outside the destination base.
-- Do not use paths writable by untrusted users and do not run `dotr` with
-  elevated privileges.
+Use real directories and byte-sensitive path lookup. Avoid bind mounts,
+hard links between copies, and paths containing `..`. Keep the
+state, checkout, and installed files disjoint. A checkout and the state
+directory can be inside the destination, but never beneath a managed path.
+Use one dedicated private state directory (0700) per destination. Trust its
+contents: a saved baseline authorizes replacement or removal of a matching
+file. This includes independently created files that match the source when
+first installed. Losing state can turn a local deletion into a new install.
 
-## Destructive operations
+Use small files: `dotr` may hold file contents and diffs in memory. Logs
+contain paths and link targets. `diff` and `sync` can disclose file contents on
+stdout, even with `--dry-run`.
 
-`--force` may replace or remove a same-name non-directory destination without
-proving that `dotr` created it. A normal unlink removes only a matching symlink,
-but force unlink also removes unrelated files and symlinks. Real directories
-receive limited protection, but that protection does not confine operations
-when an intermediate path component is a symlink.
+`install` replaces exact links into the source during migration. `uninstall`
+may remove independently created matching symlinks. Check source symlink
+targets and explicit directory links: an application editing through one can
+modify files outside the destination. Use `--force` only if you are prepared to
+replace or delete unrelated non-directory entries. `adopt` and `restore`
+overwrite one side even on conflicts. Review diffs and back up first.
 
-"Matching" means different things for different source types. For a source
-*file*, the destination symlink must point at the absolute source path. For a
-source *symlink*, the comparison uses Rust path equality, with no
-check that `dotr` placed the destination link there. An independently created
-destination symlink whose target happens to equal the source link's target is
-therefore removed by a plain unlink.
-
-Operations are incremental and non-transactional. An error can leave a
-partially updated destination, and `dotr` provides no rollback. Keep
-recoverable backups and review both base paths before running destructive
-operations.
-
-Walk errors below the source root are logged and skipped. Destination lookup
-failures may be treated as missing entries, so a successful operation does not
-prove that every requested path was inspected or changed.
-
-## Configuration
-
-A missing nested `.dotr` file selects default traversal. For `link` and
-`unlink`, a dangling `.dotr` symlink also selects default traversal without a
-warning. If a nested `.dotr` file is unreadable or malformed, those commands
-warn and use default traversal. `reconcile` fails on a nested `.dotr` file
-that is dangling, unreadable, or malformed.
-A root-level `.dotr` file is skipped and does not change traversal.
-Treat source configuration as trusted input.
-
-Changing a directory's `traverse` setting between runs does not undo the earlier
-operation, and both directions are hazardous:
-
-- Adding `traverse = "link"` after a normal link leaves the per-file links that
-  the normal link created behind. `unlink` then sees a real directory where it
-  expects a directory symlink, warns once, exits successfully, and leaves the
-  subtree in place. Remove the `.dotr` file and unlink again to clean up.
-- Removing `traverse = "link"` leaves the directory symlink in place while
-  traversal falls back to per-file handling. Walk paths below it resolve through
-  that surviving symlink, so `unlink --force` removes the *source* files. A
-  non-force unlink preserves regular files but can remove source symlinks:
-  through the directory link, each source symlink matches its own target.
-
-## Logging
-
-Default `info` logs include source and destination base paths. `debug` and
-`trace` logs include individual filesystem paths. Treat captured standard error
-as potentially sensitive.
+Keep all trees quiescent through scanning, reporting and application. Trust
+nested `.dotr` files and any symlinks to them. Invalid nested configurations
+and traversal errors fail the scan. `dotr` replaces installed regular files and
+baselines one at a time. After an interruption, inspect both sides and retry
+the same operation. There is no rollback.
 
 ## Reconcile
 
-Unlike `link` and `unlink`, `reconcile` requires real directories throughout
+`reconcile` requires real directories throughout
 the destination and manifest ancestry. It rejects `..` components in the
 source, link root, destination, and manifest paths. Keep the source (including
 its aliases) and link root disjoint from the destination and manifest.
@@ -99,9 +67,9 @@ the destination partially updated. After any partial apply, retry the same
 generation before switching. Switching first can leave newly created links
 untracked. A retry usually recovers from an I/O error.
 
-If you manually cleared a traversal-mode conflict
-and the operation failed before replacing the manifest, clean up the partial
-changes before retrying that generation:
+If you cleared a traversal-mode conflict by hand and the operation failed
+before replacing the manifest, clean up the partial changes before retrying
+that generation:
 
 1. Back up the destination and manifest.
 2. Inspect the affected paths. Remove any links the failed run created there
@@ -131,9 +99,9 @@ the paths and rejects overlaps with selected destination files or state.
 Keep the checkout and overlay separate, and avoid aliases such as bind
 mounts. Choose small files: `sync` may hold their contents and diffs in memory.
 
-Use one dedicated private `--state-dir` (0700, outside the manifest and
-source trees) per destination. Keep it private: it contains
-full file contents and authorizes automatic updates. If you lose it,
+Use one dedicated private `--state-dir` (`0700`) per destination, outside
+the manifest and source trees. The state directory contains full file contents
+and authorizes automatic updates. If you lose it,
 `sync` can mistake a local deletion for a first installation. `sync` prints
 potentially sensitive diffs to stdout, including with `--dry-run` or when
 you redirect the output. Use `--status` to see paths and actions alone.

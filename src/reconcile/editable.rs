@@ -2,6 +2,7 @@
 
 #![allow(clippy::unnecessary_debug_formatting)]
 
+mod install;
 mod report;
 
 use std::{
@@ -21,6 +22,7 @@ use tracing::info;
 
 use super::{Links, absolute, check_directories, link_directory, lookup};
 use crate::Dotr;
+pub use install::{Comparison, Inspection};
 pub use report::{Action, Report};
 
 /// A selection of regular files and its private state directory.
@@ -51,6 +53,8 @@ pub(super) struct Batch {
     dst: PathBuf,
     /// Private state root.
     state: PathBuf,
+    /// Reference tree, including compatibility with pre-existing state.
+    references: PathBuf,
     /// Selected paths, in deterministic order.
     paths: BTreeSet<PathBuf>,
 }
@@ -117,7 +121,13 @@ fn source(root: &Path, rel: &Path) -> Result<PathBuf> {
 
 impl Batch {
     fn new(dst: &Path, editable: &Editable) -> Result<Self> {
-        let state = absolute(&editable.state_dir)?;
+        let mut batch = Self::open(dst, &editable.state_dir)?;
+        batch.select(&editable.paths)?;
+        Ok(batch)
+    }
+
+    fn open(dst: &Path, state: &Path) -> Result<Self> {
+        let state = absolute(state)?;
         check_directories(&state)?;
         if let Some(meta) = lookup(&state)? {
             #[allow(clippy::verbose_bit_mask)]
@@ -138,35 +148,46 @@ impl Batch {
                 );
             }
         }
+        let mut references = state.join("current");
+        let legacy = state.join("base");
+        if lookup(&legacy)?.is_some() {
+            ensure!(lookup(&references)?.is_none(), "ambiguous reference trees");
+            references = legacy;
+        }
+        check_directories(&references)?;
+        Ok(Self {
+            dst: dst.to_owned(),
+            state,
+            references,
+            paths: BTreeSet::new(),
+        })
+    }
+
+    fn select(&mut self, selected: &[PathBuf]) -> Result<()> {
         let mut paths = BTreeSet::new();
-        for rel in &editable.paths {
+        for rel in selected {
             ensure!(
-                rel.to_str().is_some_and(|s| {
-                    s.split('/').all(|p| {
-                        !matches!(p, "" | "." | ".." | ".git" | ".dotr") && !p.contains('\0')
-                    })
+                rel.as_os_str().as_bytes().split(|&b| b == b'/').all(|p| {
+                    !matches!(p, b"" | b"." | b".." | b".git" | b".dotr") && !p.contains(&0)
                 }),
                 "invalid editable path: {rel:?}"
             );
             ensure!(paths.insert(rel.clone()), "duplicate editable path {rel:?}");
-            disjoint(&state, &dst.join(rel))?;
+            disjoint(&self.state, &self.dst.join(rel))?;
         }
-        ensure!(!paths.is_empty(), "expected editable paths");
+
         for rel in &paths {
             ensure!(
                 !rel.ancestors().skip(1).any(|p| paths.contains(p)),
                 "nested editable path: {rel:?}"
             );
         }
-        Ok(Self {
-            dst: dst.to_owned(),
-            state,
-            paths,
-        })
+        self.paths = paths;
+        Ok(())
     }
 
     fn base(&self, rel: &Path) -> PathBuf {
-        self.state.join("base").join(rel)
+        self.references.join(rel)
     }
 
     fn inspect(
@@ -252,7 +273,7 @@ impl Batch {
                 Action::Install | Action::Update | Action::Restore => {
                     let mode = 0o600 | (src.metadata()?.permissions().mode() & 0o100);
                     replace(src, &home, mode).with_context(|| format!("installing {home:?}"))?;
-                    src
+                    &home
                 }
                 Action::Adopt => {
                     replace(&home, src, src.metadata()?.permissions().mode() & 0o777)

@@ -1,189 +1,160 @@
 # dotr
 
-`dotr` manages dotfiles with symlinks and editable copies. Use `link` and `unlink` for individual
-operations, or `reconcile` to manage links and seed editable copies across
-activations. Use `sync` to compare and update editable copies against your checkout.
-The `link` and `unlink` operations support `--force`.
+Install dotfiles as writable files. Edit them in place, review local changes,
+and bring selected edits back into your checkout. `dotr` compares three copies
+of each managed regular file:
 
-## Installation
+- **Source**: the file in your dotfiles checkout.
+- **Installed**: the independent file your applications use.
+- **Baseline**: a private copy of the last contents shared by source and
+  installed files.
 
-* [Install Rust](https://www.rustup.rs/)
+`dotr` uses Linux reflinks when available and copies bytes otherwise. Editing
+one version leaves the other two unchanged. `dotr` compares file contents only.
+New installed files have mode `0600`, or `0700` if the source is executable
+by its owner.
 
-```
-cargo install dotr
-```
+## Get started
 
-## Usage
-
-```
-dotr help
-```
-
-All operations take a destination base `--dst-dir <DIR>` and an optional source
-base `--src-dir <DIR>` (default `.`). Add `--dry-run` to run without
-creating or removing anything.
-
-## Reconcile managed links
-
-Run `reconcile` each time you activate a changed source tree. Preview the
-changes with `--dry-run`:
+On Unix, run `cargo install --path .` from the `dotr` checkout. Back up your
+files and read [SECURITY.md](SECURITY.md) before installing dotfiles. Run these
+commands from a directory that contains only the files you want to manage:
 
 ```sh
-dotr --dry-run --src-dir /etc/dot --dst-dir "$HOME" reconcile \
-  --manifest "$HOME/.local/state/dotr/dot.json" --legacy-src-dir "$HOME/old-dot"
+cd ~/dotfiles
+dotr --dst-dir "$HOME" --dry-run install
+dotr --dst-dir "$HOME" install
 ```
 
-Run the same command without `--dry-run` to apply the changes. Use a dedicated,
-trusted JSON manifest for each source tree and destination pair, and keep the
-same manifest across generations. If different manifests share a destination,
-assign them disjoint sets of managed paths. If the manifest doesn't exist,
-`reconcile` starts with no recorded links.
+The destination must exist. Pass `--src-dir DIR` before the command to use
+another source instead of the current directory. To use a different private
+state directory, pass `--state-dir DIR` after each command. By default dotr
+stores baselines at `~/.state/dotr/<destination-hash>/current/<relative-path>`.
+The hash stays the same for a given absolute destination path. `dotr` also
+checks the destination identity. Existing state with a `base/` tree keeps using
+that layout.
 
-`reconcile` adopts existing links that match the desired targets. It updates or
-prunes a recorded link only if its target still matches the recorded target
-exactly. At a path where it wants to place a link, it can also replace a link
-whose target is exactly `--legacy-src-dir/<relative path>`. The legacy tree need
-not exist. Other collisions cause `reconcile` to fail before making changes.
-See [Editable files](#editable-files) for writable copies. `reconcile` never
-removes real directories and rejects `--force`.
+## Review and resolve changes
 
-For files and directories with `traverse = "link"`, the target prefix defaults
-to the absolute source path without resolving symlinks. To inspect a generation
-at a different `--src-dir` while writing stable links, pass an absolute
-`--link-root /etc/dot`. `reconcile` copies source symlink targets verbatim.
+```sh
+dotr --dst-dir "$HOME" status
+dotr --dst-dir "$HOME" diff
+dotr --dst-dir "$HOME" diff --source
+```
 
-## Editable files
+`status` lists changed regular files without showing contents. `diff` compares
+installed files against their baselines; it works without the checkout.
+`diff --source` compares source files against the same baselines.
+`dotr` shows unified diffs for text changes and lists binary changes by name.
 
-If a checkout file goes missing, recreate it before using `--adopt` or
-`--restore`. Neither command propagates deletions.
+Run `install` again to pull source changes into installed files that still
+match their baselines. If source and installed contents match, `dotr` records
+those contents as the baseline. It preserves local edits and deletions.
+If both sides changed differently, or an unrelated file already occupies
+the destination, dotr reports a conflict and exits with an error after
+applying independent changes. Choose how to resolve each file:
 
-Choose small regular files you want to edit in place. Pass the same selection
-to `reconcile` and `sync`, repeating `--editable` for each exact relative path.
-Exclude symlinks, `.git`, `.dotr`, and subtrees with `traverse = "link"`.
+```sh
+# Keep local edits: overwrite the source file.
+dotr --dst-dir "$HOME" adopt .config/helix/config.toml
+# Alternatively, discard local edits: reinstall from source.
+dotr --dst-dir "$HOME" restore .config/helix/config.toml
+```
+
+Both commands update the baseline. Use normalized relative paths to regular
+files. `adopt` needs both files, `restore` needs the source. To merge manually,
+edit the two files until they match, then run `install`.
+
+`--force install` overwrites local edits. `--force uninstall` removes edited
+installed files and their baselines.
+
+`uninstall` removes installed files that still match their baselines and
+forgets those baselines, including for files already deleted locally.
+It leaves modified files and their baselines in place. It only visits paths
+still present in the source. Retire files before removing them from the
+checkout, or review and remove their installed copies and baselines by hand.
+`--force` before `install` or `uninstall` can overwrite or delete unrelated
+files. Preview with `--dry-run`.
+
+## Traversal and migration
+
+`install` and `uninstall` replace the old `link` and `unlink` operations.
+See the `pre-three-way` tag for the old commands. On first install, `dotr`
+replaces a symlink whose target exactly matches the absolute source file path
+with a writable copy.
+Source symlinks keep their original target bytes, even if a relative target
+will now dangle. To link a directory instead of traversing it,
+put `traverse = "link"` in that directory’s `.dotr` file. `uninstall` removes
+matching links. Resolve changes of file type or traversal mode by hand.
+`dotr` skips `.git` entries and `.dotr` control files. Root-level `.dotr`
+has no effect. Invalid nested configuration fails the scan.
+
+## Generation activation and checkout sync
+
+For generation-based setups, keep using `reconcile` to manage generation links.
+You can also use it to seed writable copies at activation time, then use
+`sync` against a live checkout without rebuilding the generation:
 
 ```sh
 state="$HOME/.local/state/dotr"
 dotr --src-dir /etc/dot --dst-dir "$HOME" reconcile \
   --manifest "$state/dot.json" --state-dir "$state/editable" \
-  --editable .config/helix/config.toml
+  --all-editable --link-path bin
 
 sync_dot() {
-  dotr --src-dir "$HOME/nix/dot" --dst-dir "$HOME" sync \
-    --state-dir "$state/editable" --editable .config/helix/config.toml "$@"
+  dotr --src-dir "$HOME/dotfiles" --dst-dir "$HOME" sync \
+    --state-dir "$state/editable" --editable-from /etc/dot --link-path bin "$@"
 }
 sync_dot --status
 sync_dot --diff
 sync_dot
 ```
 
-`reconcile` seeds missing, untracked files and replaces links in place if
-their targets exactly match the recorded, desired, or legacy targets. Run
-`reconcile` before `sync` to migrate from links. It leaves tracked files alone,
-even on rollback or after local deletion. If the generation lacks a selected
-file, `reconcile` leaves its editable copy and baseline alone; resolve any
-surviving link by hand first. Use the same selection for both commands and keep the same state directory
-when changing it. If you drop
-a path and the generation still contains its source, `reconcile` expects a
-link there again.
+`--all-editable` selects regular files except paths under explicit
+`--link-path` exceptions. Repeat that option for each relative file or subtree,
+using the same list for both commands. A link-path prefix need not exist.
+`--editable-from` scans the activated generation for the selection: it excludes
+files that exist only in the checkout. Retire removed copies manually.
+Alternatively pass repeated `--editable RELPATH` to both commands for an exact
+selection. Without an editable selection `reconcile` manages only generation
+links.
 
-`sync` reads your checkout without a rebuild. Pass
-`--overlay-dir /path/to/host/dot` to prefer host overrides. For `reconcile`,
-supply a merged tree.
+`reconcile` seeds missing untracked files and converts exact managed, desired
+or legacy links. It leaves tracked editable files alone, even when you roll
+back to an older generation or have deleted the installed file. `sync` applies
+safe changes like `install` and prints diffs, calling the installed side “home”
+and the source “checkout”. Missing source files conflict. `--status` and
+`--diff` are read-only. Use `--adopt PATH` or `--restore PATH` to resolve a
+file. `--overlay-dir DIR` prefers a host checkout over the shared checkout,
+including as the target of adoption.
 
-- `--status` prints paths and actions; `--diff` adds unified diffs. Both are
-  read-only. Plain `sync` shows diffs and applies safe changes.
-- If the local bytes match the saved baseline, install checkout changes.
-  If both copies agree, save their contents as the baseline.
-- Keep local changes (including deletions) when only home changed.
-  When both changed differently, show both diffs against the baseline and
-  keep all three versions. A pre-existing different local file without a
-  baseline also conflicts. Missing checkout files always conflict; dotr
-  never propagates deletions. `sync` returns an error on conflicts after
-  applying independent updates. Inspection commands still succeed.
-- To resolve a conflict, edit the files until they match and run `sync` again,
-  or choose a side. `sync_dot --adopt .config/helix/config.toml` copies your
-  local contents over the host override if present, or over the shared checkout
-  file otherwise. Both files must exist.
-  `sync_dot --restore .config/helix/config.toml` overwrites or recreates the
-  local copy from the checkout. Inspect `--diff` first: either command can
-  discard changes.
-
-`dotr` installs a new private file that you can write to and, if the source
-is owner-executable, execute. It uses Linux reflinks where supported and
-copies otherwise. `sync` compares file contents, not permissions, extended
-attributes, or other metadata. Read [SECURITY.md](SECURITY.md) before use.
-
-## Symlinks
-
-Source symlinks are copied verbatim: the destination link receives exactly the
-target string of the source link, and `dotr` never rewrites it. Absolute targets
-keep working unchanged. Relative targets are resolved against the destination
-link's own location, so a target that pointed at a sibling outside the linked
-subtree can dangle once it lands in the destination. Shaping the destination
-tree like the source tree gives relative targets the best chance of resolving.
+Keep the same private state and trusted manifest across generations.
+`reconcile` adopts matching links, updates and prunes links matching their
+manifest records exactly, and rejects other collisions before applying changes.
+`--legacy-src-dir DIR` permits replacing exact links to a former source
+at desired paths. `--link-root DIR` sets the absolute target prefix for
+generation-owned file and directory links instead of the unresolved source
+path. Source symlinks retain their targets.
 
 ## Logging
 
-Logs use `tracing`, are written to standard error, and default to the `info`
-level. Set `DOTR_LOG` to a
+`dotr` uses `tracing` to log to standard error at the `info` level by default.
+Set `DOTR_LOG` to a
 [`tracing-subscriber` filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)
 to control filtering, for example:
 
 ```sh
-DOTR_LOG=dotr=debug dotr --dst-dir "$HOME" link
+DOTR_LOG=dotr=debug dotr --dst-dir "$HOME" install
 ```
 
 When `DOTR_LOG` is unset, `-v` selects `debug` and `-vv` selects `trace`.
 An empty `DOTR_LOG` uses that fallback; an invalid filter is a startup error.
 
-## Safety
-
-`dotr` is a convenience tool for trusted, quiescent directory trees. It does
-not generally confine operations beneath `--dst-dir`: symlinks in intermediate
-destination path components can redirect writes and removals elsewhere.
-Source and destination bases must not overlap, except with `sync` as described in `SECURITY.md`.
-
-`--force` may replace or delete entries that `dotr` did not create. Operations
-are non-transactional and provide no rollback, so review paths and keep
-recoverable backups before using force mode. Do not run `dotr` with elevated
-privileges or on paths writable by untrusted users. See [`SECURITY.md`](SECURITY.md)
-for the complete reliability model.
-
-## `.dotr` directory config
-
-A `.dotr` file (TOML format) can be placed in a non-root directory within the
-source tree to control how that directory is handled. Root-level configuration
-files are skipped but do not alter traversal.
-
-### `traverse`
-
-Controls how the directory is traversed during link/unlink operations.
-
-- `traverse = "link"` — Instead of traversing the directory and linking its contents individually, create a symlink to the directory itself. This is useful when new files created in the destination should automatically appear in the source (e.g. for revision control).
-
-The `.dotr` file itself is never linked to the destination.
-A missing nested `.dotr` file selects default traversal. For `link` and
-`unlink`, a dangling `.dotr` symlink also selects default traversal without a
-warning. If a nested `.dotr` file is unreadable or malformed, those commands
-warn and use default traversal. `reconcile` fails on a nested `.dotr` file
-that is dangling, unreadable, or malformed.
-
-Changing a directory's traversal mode does not undo the earlier operation. See
-[`SECURITY.md`](SECURITY.md) for both transition hazards: adding
-`traverse = "link"` strands the per-file links an earlier normal link created,
-and removing it leaves a directory symlink that `unlink --force` follows back
-into the source tree.
-
-Example `.dotr` file:
-
-```toml
-traverse = "link"
-```
-
 ## License
 
-dotr is licensed under: MPL-2.0
+MPL-2.0
 
 ## AI usage disclosure
 
-[I use LLMs when working on my projects.](https://dpc.pw/posts/he-went-to-the-slop-side/)
+[I use LLMs when working on my
+projects.](https://dpc.pw/posts/he-went-to-the-slop-side/)

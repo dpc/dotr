@@ -20,7 +20,7 @@ use walkdir::WalkDir;
 pub mod editable;
 use editable::{Editable, Migration};
 
-use crate::{DOTR_CONFIG_FILE, DirConfig, Dotr, Traverse, should_traverse};
+use crate::{DOTR_CONFIG_FILE, DirConfig, Dotr, Traverse};
 
 type Links = BTreeMap<PathBuf, PathBuf>;
 
@@ -109,12 +109,13 @@ fn link_directory(dir: &Path) -> Result<bool> {
     Ok(config.traverse == Some(Traverse::Link))
 }
 
-fn scan(src: &Path, root: &Path) -> Result<Links> {
+fn scan(src: &Path, root: &Path) -> Result<(Links, BTreeSet<PathBuf>)> {
+    let mut regular = BTreeSet::new();
     let mut links = Links::new();
     let mut iter = WalkDir::new(src).min_depth(1).into_iter();
     while let Some(entry) = iter.next() {
         let entry = entry?;
-        if entry.file_name() == DOTR_CONFIG_FILE {
+        if entry.file_name() == DOTR_CONFIG_FILE || entry.file_name() == ".git" {
             if entry.file_type().is_dir() {
                 iter.skip_current_dir();
             }
@@ -124,10 +125,6 @@ fn scan(src: &Path, root: &Path) -> Result<Links> {
         let rel = path.strip_prefix(src)?;
         let kind = entry.file_type();
         if kind.is_dir() {
-            if !should_traverse(&entry) {
-                iter.skip_current_dir();
-                continue;
-            }
             if !link_directory(path)
                 .with_context(|| format!("reading configuration in {path:?}"))?
             {
@@ -142,11 +139,40 @@ fn scan(src: &Path, root: &Path) -> Result<Links> {
                 kind.is_file() || kind.is_dir(),
                 "unsupported source: {path:?}"
             );
+            if kind.is_file() {
+                regular.insert(rel.to_owned());
+            }
             root.join(rel)
         };
         links.insert(rel.to_owned(), target);
     }
-    Ok(links)
+    Ok((links, regular))
+}
+
+impl Editable {
+    /// Select regular generation files outside explicitly linked subtrees.
+    /// A prefix need not be present in this generation.
+    ///
+    /// # Errors
+    ///
+    /// Invalid prefixes and incomplete scans fail the selection.
+    pub fn generation(root: &Path, linked: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        for prefix in linked {
+            ensure!(
+                prefix.to_str().is_some_and(|s| s
+                    .split('/')
+                    .all(|part| !matches!(part, "" | "." | "..") && !part.contains('\0'))),
+                "invalid link prefix {prefix:?}"
+            );
+        }
+        let root = absolute(root)?.canonicalize()?;
+        ensure!(root.is_dir(), "expected generation directory {root:?}");
+        let (_, files) = scan(&root, &root)?;
+        Ok(files
+            .into_iter()
+            .filter(|rel| !linked.iter().any(|prefix| rel.starts_with(prefix)))
+            .collect())
+    }
 }
 
 enum Change {
@@ -322,7 +348,7 @@ impl Dotr {
             Manifest::read(&file, &dst).with_context(|| format!("reading manifest {file:?}"))?;
         let replace_manifest = old.is_some();
         let mut old = old.unwrap_or_default();
-        let mut new = scan(&src, &root)?;
+        let (mut new, _) = scan(&src, &root)?;
         let copies = if let Some(selection) = editable {
             let links = Migration {
                 old: &old,
