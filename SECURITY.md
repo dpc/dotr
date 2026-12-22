@@ -6,7 +6,7 @@ and privilege requirements apply to all operations.
 
 ## Path assumptions
 
-- Source and destination bases must not overlap. Equal or nested bases can
+- Source and destination bases must not overlap (see exception for `sync` below). Equal or nested bases can
   replace or delete source data, especially with `--force`.
 - Source and destination trees must remain quiescent for the duration of an
   operation. Filesystem checks and mutations are separate system calls, so
@@ -111,3 +111,36 @@ changes before retrying that generation:
    If the old link was `a/b` and the failed run created a directory link at
    `a`, remove only the link `a`; never descend through it.
 3. Retry the same generation.
+
+## Editable files
+
+Use byte-sensitive filename lookup throughout the generation, checkout,
+overlay, destination and state trees. Case folding or Unicode normalization
+can make two selected paths alias one file and defeat overlap checks.
+State initialization stages the destination identity in the parent of
+`--state-dir`; use a writable parent on the same filesystem.
+
+Keep using the same state directory when adding or removing paths: each
+baseline belongs to one path at that destination. Pass matching selections
+to `reconcile` and `sync` so they agree on which files are editable.
+
+Use trusted paths and keep checkout, overlay, home, and state quiescent
+during `sync`, as you would for `reconcile`. You can put the checkout and
+overlay inside the destination. `sync` requires real directories throughout
+the paths and rejects overlaps with selected destination files or state.
+Keep the checkout and overlay separate, and avoid aliases such as bind
+mounts. Choose small files: `sync` may hold their contents and diffs in memory.
+
+Use one dedicated private `--state-dir` (0700, outside the manifest and
+source trees) per destination. Keep it private: it contains
+full file contents and authorizes automatic updates. If you lose it,
+`sync` can mistake a local deletion for a first installation. `sync` prints
+potentially sensitive diffs to stdout, including with `--dry-run` or when
+you redirect the output. Use `--status` to see paths and actions alone.
+Before adopting private changes, check which checkout file will receive them.
+
+`dotr` replaces each file atomically, but it does not group changes into
+a transaction. After an interruption, inspect both sides and retry the same
+operation. Back up your files before `--adopt` or `--restore`; both overwrite
+one side even when both sides changed. Neither `sync` nor `reconcile` accepts
+`--force`.

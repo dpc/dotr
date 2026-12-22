@@ -1377,3 +1377,232 @@ fn reconcile_requires_manual_cleanup_after_interrupted_directory_transition() {
     assert_success(&run());
     assert_symlink(dst.join("item"), bundle.join("item"));
 }
+
+impl Sandbox {
+    fn editable(&self, op: &str, flags: &[&str]) -> Command {
+        let mut command = if op == "reconcile" {
+            self.reconcile(flags)
+        } else {
+            self.operation_command(op, flags, &self.src, &self.dst)
+        };
+        command
+            .arg("--state-dir")
+            .arg(self.dst.join("state/editable"))
+            .args(["--editable", "config"]);
+        command
+    }
+
+    fn sync(&self, args: &[&str]) -> Output {
+        self.editable("sync", &[]).args(args).output().unwrap()
+    }
+
+    fn activate(&self) {
+        assert_success(&self.editable("reconcile", &[]).output().unwrap());
+    }
+}
+
+#[test]
+fn activation_converts_a_recorded_link_once_and_preserves_local_deletions() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new();
+    let src = s.src.join("config");
+    let home = s.dst.join("config");
+    write(&src, "old");
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o555)).unwrap();
+    symlink("target", s.src.join("special")).unwrap();
+    assert_success(
+        &s.reconcile(&[])
+            .args(["--link-root", "/old"])
+            .output()
+            .unwrap(),
+    );
+    assert_success(&s.editable("reconcile", &["--dry-run"]).output().unwrap());
+    assert_eq!(home.read_link().unwrap(), Path::new("/old/config"));
+    assert!(!s.dst.join("state/editable").exists());
+    s.activate();
+    assert!(!home.is_symlink());
+    assert_eq!(home.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        s.dst.join("special").read_link().unwrap(),
+        Path::new("target")
+    );
+    assert!(!fs::read_to_string(s.manifest()).unwrap().contains("config"));
+    assert_eq!(
+        s.dst
+            .join("state/editable")
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    fs::remove_file(&src).unwrap();
+    write(&src, "new generation");
+    s.activate();
+    assert_eq!(fs::read(&home).unwrap(), b"old");
+    assert_success(&s.sync(&[]));
+    assert_eq!(fs::read(&home).unwrap(), b"new generation");
+    fs::remove_file(&home).unwrap();
+    s.activate();
+    assert_success(&s.sync(&[]));
+    assert!(!home.exists());
+    assert_runtime_error(&s.sync(&["--adopt", "config"]));
+    assert_success(&s.sync(&["--restore", "config"]));
+    assert_eq!(fs::read(&home).unwrap(), b"new generation");
+}
+
+#[test]
+fn checkout_reports_both_sides_and_adopts_only_into_the_effective_source() {
+    let s = Sandbox::new();
+    let src = s.src.join("config");
+    let home = s.dst.join("config");
+    let overlay = s.dst.join("checkout");
+    fs::create_dir(&overlay).unwrap();
+    let host = overlay.join("config");
+    write(&src, "base\n");
+    s.activate();
+    write(&home, "local\n");
+    let output = s.sync(&[]);
+    assert_success(&output);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("+local"));
+    assert!(!stderr(&output).contains("+local"));
+    assert_eq!(fs::read(&src).unwrap(), b"base\n");
+    write(&host, "host\n");
+    write(s.src.join("other"), "before");
+    let run = |args: &[&str]| {
+        s.editable("sync", &[])
+            .arg("--overlay-dir")
+            .arg(&overlay)
+            .args(["--editable", "other"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let status = run(&["--status"]);
+    assert_success(&status);
+    assert!(!String::from_utf8_lossy(&status.stdout).contains("+local"));
+    let diff = run(&["--diff"]);
+    assert_success(&diff);
+    let text = String::from_utf8_lossy(&diff.stdout);
+    assert!(
+        text.contains("+local") && text.contains("+host") && text.matches("-base").count() == 2,
+        "{text}"
+    );
+    assert!(!s.dst.join("other").exists());
+    assert_runtime_error(&run(&[]));
+    assert_eq!(fs::read(s.dst.join("other")).unwrap(), b"before");
+    assert_eq!(fs::read(&home).unwrap(), b"local\n");
+    assert_eq!(fs::read(&host).unwrap(), b"host\n");
+    write(s.src.join("other"), "after");
+    assert_success(&run(&["--adopt", "config"]));
+    assert_eq!(fs::read(s.dst.join("other")).unwrap(), b"before");
+    assert_eq!(fs::read(&src).unwrap(), b"base\n");
+    assert_eq!(fs::read(&host).unwrap(), b"local\n");
+    write(&host, "next");
+    assert_success(&run(&[]));
+    assert_eq!(fs::read(&home).unwrap(), b"next");
+}
+
+#[test]
+fn untracked_collision_convergence_and_source_removal() {
+    let s = Sandbox::new();
+    let src = s.src.join("config");
+    let home = s.dst.join("config");
+    write(&src, "source");
+    write(&home, "mine");
+    s.activate();
+    assert_runtime_error(&s.sync(&[]));
+    assert_eq!(fs::read(&home).unwrap(), b"mine");
+    write(&src, "mine");
+    assert_success(&s.sync(&[]));
+    fs::remove_file(&src).unwrap();
+    s.activate();
+    assert_runtime_error(&s.sync(&[]));
+    assert_runtime_error(&s.sync(&["--restore", "config"]));
+    assert_eq!(fs::read(&home).unwrap(), b"mine");
+    fs::write(&src, b"new\0bytes").unwrap();
+    let preview = s.editable("sync", &["--dry-run"]).output().unwrap();
+    assert_success(&preview);
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("Binary files"));
+    assert_eq!(fs::read(&home).unwrap(), b"mine");
+    assert_success(&s.sync(&[]));
+    assert_eq!(fs::read(&home).unwrap(), b"new\0bytes");
+}
+
+#[test]
+fn editable_preflight_rejects_unexpected_links_and_overlaps_before_writing() {
+    let s = Sandbox::new();
+    write(s.src.join("config"), "new");
+    let home = s.dst.join("config");
+    symlink("/etc/dot//config", &home).unwrap();
+    let activate = || {
+        s.editable("reconcile", &[])
+            .args(["--link-root", "/etc/dot"])
+            .output()
+            .unwrap()
+    };
+    assert_runtime_error(&activate());
+    assert_runtime_error(&s.sync(&["--restore", "config"]));
+    assert_eq!(
+        home.read_link().unwrap().as_os_str(),
+        OsStr::new("/etc/dot//config")
+    );
+    fs::remove_file(&home).unwrap();
+    for (rel, message) in [
+        ("../escape", "invalid editable path"),
+        ("/absolute", "invalid editable path"),
+        ("config/nested", "nested editable path"),
+        ("state/editable/child", "overlapping paths"),
+        (".dotr", "invalid editable path"),
+    ] {
+        assert_error(&s.sync(&["--status", "--editable", rel]), message);
+    }
+    assert_runtime_error(&s.editable("sync", &["--force"]).output().unwrap());
+    symlink(&s.src, s.dst.join("redirect")).unwrap();
+    assert_error(
+        &s.sync(&["--editable", "redirect/config"]),
+        "expected a real directory",
+    );
+    fs::remove_file(s.dst.join("redirect")).unwrap();
+    symlink(&s.dst, s.src.join("redirect")).unwrap();
+    assert_error(
+        &s.sync(&["--editable", "redirect/config"]),
+        "expected a traversable source directory",
+    );
+    let tree = s.src.join("tree");
+    fs::create_dir(&tree).unwrap();
+    write(tree.join(".dotr"), "traverse = \"link\"");
+    write(tree.join("leaf"), "value");
+    assert_runtime_error(&s.sync(&["--editable", "tree/leaf"]));
+    assert_runtime_error(
+        &s.editable("reconcile", &[])
+            .args(["--editable", "tree/leaf"])
+            .output()
+            .unwrap(),
+    );
+    symlink(&s.home, s.dst.join("state")).unwrap();
+    assert_runtime_error(&s.sync(&[]));
+    assert!(!home.exists());
+}
+
+#[test]
+fn host_override_masks_a_non_traversable_shared_path() {
+    let s = Sandbox::new();
+    let host = s.dst.join("checkout");
+    fs::create_dir_all(host.join("dir")).unwrap();
+    write(host.join("dir/file"), "host");
+    write(s.src.join("dir"), "shared");
+    write(s.src.join("config"), "fallback");
+    let output = s
+        .editable("sync", &[])
+        .arg("--overlay-dir")
+        .arg(host)
+        .args(["--editable", "dir/file"])
+        .output()
+        .unwrap();
+    assert_success(&output);
+    assert_eq!(fs::read(s.dst.join("dir/file")).unwrap(), b"host");
+    assert_eq!(fs::read(s.dst.join("config")).unwrap(), b"fallback");
+}

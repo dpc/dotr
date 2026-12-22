@@ -1,6 +1,7 @@
 //! Filesystem operations for linking and unlinking a dotfile tree.
 
 mod reconcile;
+pub use reconcile::editable::{Action, Editable, Report, SyncMode};
 
 use std::{
     ffi::OsStr,

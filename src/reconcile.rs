@@ -17,6 +17,9 @@ use tempfile::NamedTempFile;
 use tracing::info;
 use walkdir::WalkDir;
 
+pub mod editable;
+use editable::{Editable, Migration};
+
 use crate::{DOTR_CONFIG_FILE, DirConfig, Dotr, Traverse, should_traverse};
 
 type Links = BTreeMap<PathBuf, PathBuf>;
@@ -248,6 +251,25 @@ impl Dotr {
         link_root: Option<&Path>,
         legacy_src_dir: Option<&Path>,
     ) -> Result<()> {
+        self.reconcile_editable(src, dst, manifest, link_root, legacy_src_dir, None)
+    }
+
+    /// Like [`Self::reconcile`], but seed selected writable copies instead of
+    /// links, preserving existing files and never refreshing tracked paths.
+    /// All participating trees must use byte-sensitive filename lookup.
+    ///
+    /// # Errors
+    ///
+    /// Also rejects unsafe editable paths, state and migration conflicts.
+    pub fn reconcile_editable(
+        &self,
+        src: &Path,
+        dst: &Path,
+        manifest: &Path,
+        link_root: Option<&Path>,
+        legacy_src_dir: Option<&Path>,
+        editable: Option<&Editable>,
+    ) -> Result<()> {
         ensure!(!self.force, "reconcile does not support --force");
         let root = match link_root {
             Some(root) => root.to_owned(),
@@ -281,6 +303,13 @@ impl Dotr {
         let file = absolute(manifest)?;
         // An unresolved alias could itself be a stale link about to be pruned.
         for base in [&src, &source_path, &absolute(&root)?] {
+            if let Some(selection) = editable {
+                let state = absolute(&selection.state_dir)?;
+                ensure!(
+                    !state.starts_with(base) && !base.starts_with(&state),
+                    "source or link root {base:?} overlaps editable state"
+                );
+            }
             ensure!(
                 !base.starts_with(&dst)
                     && !dst.starts_with(base)
@@ -292,8 +321,23 @@ impl Dotr {
         let old =
             Manifest::read(&file, &dst).with_context(|| format!("reading manifest {file:?}"))?;
         let replace_manifest = old.is_some();
-        let old = old.unwrap_or_default();
-        let new = scan(&src, &root)?;
+        let mut old = old.unwrap_or_default();
+        let mut new = scan(&src, &root)?;
+        let copies = if let Some(selection) = editable {
+            let links = Migration {
+                old: &old,
+                new: &new,
+                legacy: legacy_src_dir,
+            };
+            let copies = editable::seed(selection, &src, &dst, &file, &links)?;
+            for path in &selection.paths {
+                old.remove(path);
+                new.remove(path);
+            }
+            Some(copies)
+        } else {
+            None
+        };
         let changes = plan(&dst, &file, &old, &new, legacy_src_dir)?;
         let state = Manifest {
             destination: dst,
@@ -310,6 +354,9 @@ impl Dotr {
         fs::create_dir_all(parent)?;
         let mut temp = NamedTempFile::new_in(parent)?;
         temp.write_all(&bytes)?;
+        if let Some((batch, reports)) = copies {
+            batch.apply(&reports)?;
+        }
         for (path, change) in changes {
             change
                 .apply(&path)

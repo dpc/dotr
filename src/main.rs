@@ -1,12 +1,13 @@
 //! Command-line interface for `dotr`.
 
 mod opts;
+mod report;
 
 use std::{io, process};
 
 use anyhow::Context;
 use clap::Parser;
-use dotr::Dotr;
+use dotr::{Dotr, Editable, SyncMode};
 use tracing_subscriber::{EnvFilter, FmtSubscriber, filter::LevelFilter};
 
 fn init_tracing(verbosity: u8) -> anyhow::Result<()> {
@@ -55,15 +56,60 @@ fn run() -> anyhow::Result<()> {
             manifest,
             link_root,
             legacy_src_dir,
-        } => dotr
-            .reconcile(
+            editable,
+            state_dir,
+        } => {
+            let editable = state_dir.map(|state_dir| Editable {
+                paths: editable,
+                state_dir,
+            });
+            dotr.reconcile_editable(
                 &opts.src_dir,
                 &opts.dst_dir,
                 &manifest,
                 link_root.as_deref(),
                 legacy_src_dir.as_deref(),
+                editable.as_ref(),
             )
-            .context("reconcile failed")?,
+            .context("reconcile failed")?;
+        }
+        opts::Command::Sync {
+            editable,
+            state_dir,
+            overlay_dir,
+            diff,
+            status,
+            adopt,
+            restore,
+        } => {
+            let mode = match (adopt, restore, diff, status) {
+                (Some(path), _, _, _) => SyncMode::Adopt(path),
+                (_, Some(path), _, _) => SyncMode::Restore(path),
+                (_, _, true, _) => SyncMode::Diff,
+                (_, _, _, true) => SyncMode::Status,
+                _ => SyncMode::Sync,
+            };
+            let show_diffs = !status;
+            let preview = opts.dry_run || diff || status;
+            let editable = Editable {
+                paths: editable,
+                state_dir,
+            };
+            let mut out = io::stdout().lock();
+
+            dotr.sync(
+                &opts.src_dir,
+                &opts.dst_dir,
+                &editable,
+                overlay_dir.as_deref(),
+                &mode,
+                |item| {
+                    report::write(&mut out, item, show_diffs, preview)
+                        .context("could not write sync report")
+                },
+            )
+            .context("sync failed")?;
+        }
     }
 
     Ok(())
